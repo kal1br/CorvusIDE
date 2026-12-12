@@ -1,0 +1,18 @@
+[package]
+name = "ide"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Fast, lightweight, AI-native editor spike (PHP + Go) built on GPUI Kit."
+
+[[bin]]
+name = "ide"
+path = "src/main.rs"
+
+[dependencies]
+gpui-kit = { version = "0.13", features = ["tree-sitter-go", "tree-sitter-php"] }
+ide-core = { path = "../core" }
+lsp-types = { version = "0.97", features = ["proposed"] }
+serde_json.workspace = true
+url.workspace = true
+smol = "2"

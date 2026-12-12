@@ -1,0 +1,363 @@
+//! A small synchronous LSP client over stdio.
+//!
+//! Design notes:
+//! * The writer and reader run on dedicated threads, so callers can issue
+//!   requests from any thread (including `smol::unblock` inside GPUI).
+//! * `request*` blocks the calling thread until the response arrives or the
+//!   timeout expires. Never call it from the UI thread.
+//! * Server-initiated requests (`workspace/configuration`,
+//!   `client/registerCapability`, ...) are answered automatically with a
+//!   generic response so servers such as `gopls` do not stall.
+
+use std::{
+    collections::HashMap,
+    io::{BufRead, BufReader, BufWriter, Write},
+    path::Path,
+    process::{Child, Command, Stdio},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicI64, Ordering},
+        mpsc::{self, Sender},
+    },
+    time::Duration,
+};
+
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use url::Url;
+
+use crate::error::{Error, Result};
+
+use super::framing::{encode_message, read_message};
+
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Handle to a running language server process.
+#[derive(Clone)]
+pub struct LspClient {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    child: Mutex<Child>,
+    outbound: Sender<Vec<u8>>,
+    pending: Arc<Mutex<HashMap<i64, Sender<Value>>>>,
+    diagnostics: Arc<Mutex<HashMap<String, Vec<Value>>>>,
+    next_id: AtomicI64,
+}
+
+impl LspClient {
+    /// Spawn a language server process. `root` becomes its working directory.
+    pub fn spawn(command: &str, args: &[String], root: &Path) -> Result<Self> {
+        let mut child = Command::new(command)
+            .args(args)
+            .current_dir(root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| Error::Protocol("language server has no stdin".into()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| Error::Protocol("language server has no stdout".into()))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| Error::Protocol("language server has no stderr".into()))?;
+
+        let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>();
+
+        // Writer thread.
+        std::thread::Builder::new()
+            .name("lsp-writer".into())
+            .spawn(move || {
+                let mut writer = BufWriter::new(stdin);
+                for bytes in out_rx {
+                    if writer.write_all(&bytes).is_err() || writer.flush().is_err() {
+                        break;
+                    }
+                }
+            })?;
+
+        let pending: Arc<Mutex<HashMap<i64, Sender<Value>>>> = Arc::new(Mutex::new(HashMap::new()));
+        let diagnostics: Arc<Mutex<HashMap<String, Vec<Value>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+
+        // Reader thread. It also needs the outbound channel to answer
+        // server-initiated requests.
+        let reader_pending = pending.clone();
+        let reader_diagnostics = diagnostics.clone();
+        let reader_outbound = out_tx.clone();
+        std::thread::Builder::new()
+            .name("lsp-reader".into())
+            .spawn(move || {
+                reader_loop(stdout, reader_pending, reader_diagnostics, reader_outbound);
+            })?;
+
+        // Forward server logs to stderr so they show up in the terminal.
+        std::thread::Builder::new()
+            .name("lsp-stderr".into())
+            .spawn(move || {
+                for line in BufReader::new(stderr)
+                    .lines()
+                    .map_while(std::result::Result::ok)
+                {
+                    eprintln!("[lsp] {line}");
+                }
+            })?;
+
+        Ok(Self {
+            inner: Arc::new(Inner {
+                child: Mutex::new(child),
+                outbound: out_tx,
+                pending,
+                diagnostics,
+                next_id: AtomicI64::new(1),
+            }),
+        })
+    }
+
+    /// Run the `initialize` / `initialized` handshake and return the server
+    /// capabilities.
+    pub fn initialize(&self, root: &Path) -> Result<Value> {
+        let root_uri = Url::from_directory_path(root)
+            .map_err(|_| Error::Protocol(format!("invalid root path: {}", root.display())))?
+            .to_string();
+
+        let params = json!({
+            "processId": std::process::id(),
+            "clientInfo": { "name": "ide-spike", "version": env!("CARGO_PKG_VERSION") },
+            "rootUri": root_uri.clone(),
+            "workspaceFolders": [ { "uri": root_uri, "name": "root" } ],
+            "capabilities": {
+                "textDocument": {
+                    "synchronization": { "dynamicRegistration": false },
+                    "completion": {
+                        "completionItem": {
+                            "snippetSupport": true,
+                            "documentationFormat": ["markdown", "plaintext"]
+                        }
+                    },
+                    "hover": { "contentFormat": ["markdown", "plaintext"] },
+                    "definition": { "linkSupport": true },
+                    "publishDiagnostics": { "relatedInformation": true }
+                },
+                "workspace": { "workspaceFolders": true }
+            }
+        });
+
+        let result = self.request_value("initialize", params)?;
+        self.notify("initialized", json!({}))?;
+        Ok(result)
+    }
+
+    pub fn did_open(&self, uri: &str, language_id: &str, text: &str) -> Result<()> {
+        self.notify(
+            "textDocument/didOpen",
+            json!({
+                "textDocument": {
+                    "uri": uri,
+                    "languageId": language_id,
+                    "version": 1,
+                    "text": text
+                }
+            }),
+        )
+    }
+
+    pub fn did_change(&self, uri: &str, version: i64, text: &str) -> Result<()> {
+        self.notify(
+            "textDocument/didChange",
+            json!({
+                "textDocument": { "uri": uri, "version": version },
+                "contentChanges": [ { "text": text } ]
+            }),
+        )
+    }
+
+    pub fn did_save(&self, uri: &str) -> Result<()> {
+        self.notify(
+            "textDocument/didSave",
+            json!({ "textDocument": { "uri": uri } }),
+        )
+    }
+
+    pub fn completion(&self, uri: &str, line: u32, character: u32) -> Result<Value> {
+        self.request_value(
+            "textDocument/completion",
+            json!({
+                "textDocument": { "uri": uri },
+                "position": { "line": line, "character": character },
+                "context": { "triggerKind": 1 }
+            }),
+        )
+    }
+
+    pub fn hover(&self, uri: &str, line: u32, character: u32) -> Result<Value> {
+        self.request_value(
+            "textDocument/hover",
+            json!({
+                "textDocument": { "uri": uri },
+                "position": { "line": line, "character": character }
+            }),
+        )
+    }
+
+    pub fn definition(&self, uri: &str, line: u32, character: u32) -> Result<Value> {
+        self.request_value(
+            "textDocument/definition",
+            json!({
+                "textDocument": { "uri": uri },
+                "position": { "line": line, "character": character }
+            }),
+        )
+    }
+
+    /// Latest diagnostics pushed by the server for `uri`.
+    pub fn diagnostics(&self, uri: &str) -> Vec<Value> {
+        self.inner
+            .diagnostics
+            .lock()
+            .expect("diagnostics mutex poisoned")
+            .get(uri)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn notify(&self, method: &str, params: Value) -> Result<()> {
+        self.send(json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params
+        }))
+    }
+
+    pub fn request_value(&self, method: &str, params: Value) -> Result<Value> {
+        let id = self.inner.next_id.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = mpsc::channel();
+
+        self.inner
+            .pending
+            .lock()
+            .expect("pending mutex poisoned")
+            .insert(id, tx);
+
+        self.send(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params
+        }))?;
+
+        let message = rx
+            .recv_timeout(REQUEST_TIMEOUT)
+            .map_err(|_| Error::Timeout(REQUEST_TIMEOUT))?;
+
+        if let Some(error) = message.get("error") {
+            return Err(Error::Protocol(format!("{method} failed: {error}")));
+        }
+
+        Ok(message.get("result").cloned().unwrap_or(Value::Null))
+    }
+
+    pub fn request<T: DeserializeOwned>(&self, method: &str, params: Value) -> Result<T> {
+        let value = self.request_value(method, params)?;
+        Ok(serde_json::from_value(value)?)
+    }
+
+    fn send(&self, body: Value) -> Result<()> {
+        let bytes = serde_json::to_vec(&body)?;
+        self.inner
+            .outbound
+            .send(encode_message(&bytes))
+            .map_err(|err| Error::Protocol(err.to_string()))
+    }
+}
+
+fn reader_loop(
+    stdout: impl std::io::Read,
+    pending: Arc<Mutex<HashMap<i64, Sender<Value>>>>,
+    diagnostics: Arc<Mutex<HashMap<String, Vec<Value>>>>,
+    outbound: Sender<Vec<u8>>,
+) {
+    let mut reader = BufReader::new(stdout);
+
+    loop {
+        let Ok(Some(bytes)) = read_message(&mut reader) else {
+            break;
+        };
+        let Ok(message) = serde_json::from_slice::<Value>(&bytes) else {
+            continue;
+        };
+
+        // Responses have an id and no method.
+        if let Some(id) = message.get("id").and_then(Value::as_i64) {
+            if message.get("method").is_none() {
+                if let Some(tx) = pending.lock().expect("pending mutex poisoned").remove(&id) {
+                    let _ = tx.send(message);
+                }
+                continue;
+            }
+
+            // Server-initiated request: answer generically.
+            let result = answer_server_request(&message);
+            let reply = json!({ "jsonrpc": "2.0", "id": id, "result": result });
+            if let Ok(bytes) = serde_json::to_vec(&reply) {
+                let _ = outbound.send(encode_message(&bytes));
+            }
+            continue;
+        }
+
+        // Notifications.
+        if message.get("method").and_then(Value::as_str) == Some("textDocument/publishDiagnostics")
+        {
+            if let Some(params) = message.get("params") {
+                if let Some(uri) = params.get("uri").and_then(Value::as_str) {
+                    let list = params
+                        .get("diagnostics")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    diagnostics
+                        .lock()
+                        .expect("diagnostics mutex poisoned")
+                        .insert(uri.to_string(), list);
+                }
+            }
+        }
+    }
+
+    // Wake up any blocked requesters.
+    pending.lock().expect("pending mutex poisoned").clear();
+}
+
+fn answer_server_request(message: &Value) -> Value {
+    match message.get("method").and_then(Value::as_str) {
+        // The client must return one configuration object per requested item.
+        Some("workspace/configuration") => {
+            let count = message
+                .get("params")
+                .and_then(|p| p.get("items"))
+                .and_then(Value::as_array)
+                .map(Vec::len)
+                .unwrap_or(0);
+            Value::Array((0..count).map(|_| json!({})).collect())
+        }
+        // Registration / progress / unknown requests: acknowledge with null.
+        _ => Value::Null,
+    }
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        if let Ok(mut child) = self.child.lock() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}

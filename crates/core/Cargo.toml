@@ -1,0 +1,13 @@
+[package]
+name = "ide-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Language-agnostic LSP client and AI provider abstraction for the ide spike."
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+url.workspace = true
+reqwest.workspace = true

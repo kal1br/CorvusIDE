@@ -1,0 +1,7 @@
+{
+    "name": "example/sample",
+    "description": "Spike fixture for PHP language-server checks",
+    "require": {
+        "php": ">=8.1"
+    }
+}
