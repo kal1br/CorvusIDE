@@ -13,27 +13,32 @@ use std::{
     path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
+    time::Duration,
 };
 
 use corvus_core::{
     ai::{AiConfig, LanguageModel, build_model},
     lsp::{LspClient, SyncKind, TextChange},
     project::{self, Language},
+    project_search::{self, Hit, SearchOptions},
+    source_index,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
-    ActiveTheme, Icon, Sizable, TitleBar,
+    ActiveTheme, Icon, Selectable, Sizable, TitleBar,
     button::{Button, ButtonVariants},
     h_flex,
     highlighter::{Diagnostic, DiagnosticSeverity},
     input::{
-        Editor, EditorState, InputEvent, Position, Rope, RopeExt, ShowDocumentHandler, TabSize,
+        Editor, EditorState, Enter, Escape, Input, InputEvent, InputState, MoveDown, MoveUp,
+        Position, Rope, RopeExt, ShowDocumentHandler, TabSize,
     },
     label::Label,
     list::ListItem,
     menu::AppMenuBar,
     status_bar::StatusBar,
+    tooltip::Tooltip,
     tree::{Tree, TreeEvent, TreeState},
     v_flex,
 };
@@ -48,13 +53,23 @@ actions!(
     ide,
     [
         OpenProject,
+        QuickOpen,
+        ProjectSearch,
         SaveFile,
         CloseTab,
         NextTab,
         PrevTab,
-        ToggleTerminal
+        ToggleTerminal,
+        ToggleSidebar
     ]
 );
+
+/// Which view the narrow activity bar shows in the left container.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SidebarView {
+    Files,
+    Search,
+}
 
 /// One open file. The editor entity owns the document text and undo history;
 /// the rest is the per-file session state needed by the language server.
@@ -80,6 +95,42 @@ struct Buffer {
     /// `textDocument/didOpen` has been sent for this buffer.
     opened: bool,
     diagnostics: u64,
+    _subscription: Subscription,
+}
+
+/// How many quick-open results are shown at once.
+const QUICK_OPEN_LIMIT: usize = 50;
+
+/// How many project-search rows are requested from the core.
+const PROJECT_SEARCH_LIMIT: usize = 200;
+
+/// Quiet period after the last keystroke before the search starts.
+const PROJECT_SEARCH_DEBOUNCE: Duration = Duration::from_millis(250);
+
+/// A quick-open (`Ctrl+P`) session: the query field, the current filtered
+/// results and the highlighted row.
+struct QuickOpenState {
+    input: Entity<InputState>,
+    results: Vec<source_index::Match>,
+    selected: usize,
+    /// Keeps the highlighted row visible while the user navigates.
+    scroll: ScrollHandle,
+    _subscription: Subscription,
+}
+
+/// A project-wide search (`Ctrl+Shift+F`) session shown in the left view
+/// container: query field, toggles, grouped results and a status line.
+struct ProjectSearchState {
+    input: Entity<InputState>,
+    case_sensitive: bool,
+    whole_word: bool,
+    results: Vec<Hit>,
+    /// Flat index into `results` (file headers are not selectable).
+    selected: usize,
+    searching: bool,
+    /// Only the newest request may install its results.
+    generation: u64,
+    scroll: ScrollHandle,
     _subscription: Subscription,
 }
 
@@ -132,6 +183,15 @@ pub struct IdeApp {
     wsl_loading: bool,
     terminal: Option<Entity<TerminalState>>,
     terminal_visible: bool,
+    sidebar_view: SidebarView,
+    sidebar_visible: bool,
+    /// Fuzzy index of the current project's files, built in the background.
+    index: Option<Arc<Vec<String>>>,
+    /// Project the index belongs to (or is being built for).
+    index_root: Option<PathBuf>,
+    index_building: bool,
+    quick_open: Option<QuickOpenState>,
+    project_search: Option<ProjectSearchState>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -189,6 +249,13 @@ impl IdeApp {
             wsl_loading: false,
             terminal: None,
             terminal_visible: false,
+            sidebar_view: SidebarView::Files,
+            sidebar_visible: true,
+            index: None,
+            index_root: None,
+            index_building: false,
+            quick_open: None,
+            project_search: None,
             _subscriptions: vec![tree_subscription],
         };
 
@@ -279,6 +346,16 @@ impl IdeApp {
         self.client_restarts.clear();
         // A running shell keeps the old project's working directory.
         self.terminal = None;
+        // The file index and an open quick-open dialog belong to the old
+        // project.
+        self.index = None;
+        self.index_root = None;
+        self.index_building = false;
+        self.quick_open = None;
+        self.project_search = None;
+        // Every new project starts with the explorer visible.
+        self.sidebar_visible = true;
+        self.sidebar_view = SidebarView::Files;
         // Background starts from the previous project must not install their
         // servers into this one.
         self.project_generation += 1;
@@ -314,6 +391,10 @@ impl IdeApp {
         if self.terminal_visible {
             self.ensure_terminal(cx);
         }
+
+        // Indexing runs in the background; `Ctrl+P` shows a progress line
+        // until the files arrive.
+        self.start_index_build(cx);
     }
 
     /// The terminal entity for this project, started on first use.
@@ -383,6 +464,433 @@ impl IdeApp {
         let items = workspace::visible_items(&root, &self.expanded);
         self.tree.update(cx, |tree, cx| tree.set_items(items, cx));
         cx.notify();
+    }
+
+    /// Build the quick-open file index away from the UI thread.
+    ///
+    /// The result is dropped when the project changed in the meantime, the same
+    /// generation check the language-server starts use.
+    fn start_index_build(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.root.clone() else {
+            return;
+        };
+        if self.index_root.as_deref() == Some(root.as_path()) && self.index.is_some() {
+            return;
+        }
+
+        self.index = None;
+        self.index_root = Some(root.clone());
+        self.index_building = true;
+        self.refresh_quick_open(cx);
+
+        let generation = self.project_generation;
+        // WSL projects are indexed inside the distribution: a UNC walk over
+        // 9P is much slower than `find`.
+        let wsl = self
+            .path_map
+            .as_ref()
+            .and_then(|map| map.unix_path(&root).map(|unix| (map.distro.clone(), unix)));
+        let task = cx.background_spawn(async move {
+            smol::unblock(move || match wsl {
+                Some((distro, unix_root)) => source_index::build_wsl(&distro, &unix_root),
+                None => source_index::build_local(&root),
+            })
+            .await
+        });
+        cx.spawn(async move |this, cx| {
+            let files = task.await;
+            this.update(cx, |this, cx| this.on_index_ready(generation, files, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    fn on_index_ready(&mut self, generation: u64, files: Vec<String>, cx: &mut Context<Self>) {
+        if generation != self.project_generation {
+            return;
+        }
+        self.index = Some(Arc::new(files));
+        self.index_building = false;
+        if self.quick_open.is_some() {
+            self.refresh_quick_open(cx);
+        }
+        if self.project_search.is_some() {
+            // The panel was waiting for the index; run the pending query now.
+            self.schedule_project_search(false, cx);
+        }
+        cx.notify();
+    }
+
+    /// `Ctrl+P`: open the dialog, or close it if it is already showing.
+    fn toggle_quick_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.quick_open.is_some() {
+            self.close_quick_open(window, cx);
+        } else {
+            self.open_quick_open(window, cx);
+        }
+    }
+
+    fn open_quick_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.root.is_none() {
+            self.status = "Сначала откройте проект".to_string();
+            cx.notify();
+            return;
+        }
+        if self.quick_open.is_some() {
+            return;
+        }
+
+        let input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Начните вводить имя файла…"));
+        let subscription = cx.subscribe(&input, |this, _input, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.refresh_quick_open(cx);
+            }
+        });
+        self.quick_open = Some(QuickOpenState {
+            input: input.clone(),
+            results: Vec::new(),
+            selected: 0,
+            scroll: ScrollHandle::new(),
+            _subscription: subscription,
+        });
+        self.refresh_quick_open(cx);
+        input.update(cx, |input, cx| input.focus(window, cx));
+
+        if self.index.is_none() && !self.index_building {
+            self.start_index_build(cx);
+        }
+        cx.notify();
+    }
+
+    fn close_quick_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.quick_open.take().is_none() {
+            return;
+        }
+        // Focus goes back to the editor the dialog was opened over.
+        if let Some(editor) = self.active_editor() {
+            focus_editor(&editor, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Re-run the current query against the index and select the best match.
+    fn refresh_quick_open(&mut self, cx: &mut Context<Self>) {
+        let Some(open) = &self.quick_open else {
+            return;
+        };
+        let query = open.input.read(cx).value().to_string();
+        let results = match &self.index {
+            Some(index) => source_index::filter(index, &query, QUICK_OPEN_LIMIT),
+            None => Vec::new(),
+        };
+
+        let Some(open) = &mut self.quick_open else {
+            return;
+        };
+        open.results = results;
+        open.selected = 0;
+        // A new query starts at the top of the list.
+        open.scroll.scroll_to_item(0);
+        cx.notify();
+    }
+
+    fn quick_open_move(&mut self, step: isize, cx: &mut Context<Self>) {
+        let Some(open) = &mut self.quick_open else {
+            return;
+        };
+        if open.results.is_empty() {
+            return;
+        }
+        let len = open.results.len() as isize;
+        open.selected = (open.selected as isize + step).rem_euclid(len) as usize;
+        open.scroll.scroll_to_item(open.selected);
+        cx.notify();
+    }
+
+    /// Open the selected result (Enter or click).
+    fn quick_open_accept(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.quick_open.as_ref().map(|open| open.selected) else {
+            return;
+        };
+        self.quick_open_accept_index(index, window, cx);
+    }
+
+    fn quick_open_accept_index(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(found) = self
+            .quick_open
+            .as_ref()
+            .and_then(|open| open.results.get(index))
+            .cloned()
+        else {
+            return;
+        };
+        let Some(root) = self.root.clone() else {
+            return;
+        };
+
+        let relative = found.path.replace('/', std::path::MAIN_SEPARATOR_STR);
+        self.close_quick_open(window, cx);
+        self.open_file(root.join(relative), window, cx);
+    }
+
+    /// `Ctrl+Shift+F`: show the search view in the left container and focus its
+    /// query field. Pressing it again only refocuses the field; `Esc` or the
+    /// close button switches back to the file tree.
+    fn show_project_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.root.is_none() {
+            self.status = "Сначала откройте проект".to_string();
+            cx.notify();
+            return;
+        }
+        self.sidebar_visible = true;
+        self.sidebar_view = SidebarView::Search;
+
+        if self.project_search.is_none() {
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder("Искать в проекте…"));
+            let subscription = cx.subscribe(&input, |this, _input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.schedule_project_search(true, cx);
+                }
+            });
+            self.project_search = Some(ProjectSearchState {
+                input: input.clone(),
+                case_sensitive: false,
+                whole_word: false,
+                results: Vec::new(),
+                selected: 0,
+                searching: false,
+                generation: 0,
+                scroll: ScrollHandle::new(),
+                _subscription: subscription,
+            });
+
+            if self.index.is_none() && !self.index_building {
+                self.start_index_build(cx);
+            }
+        }
+
+        if let Some(search) = &self.project_search {
+            search.input.update(cx, |input, cx| input.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    /// Close the search view: the left container goes back to the file tree.
+    /// The query and results are kept, so reopening the view is instant.
+    fn close_project_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar_view = SidebarView::Files;
+        if let Some(editor) = self.active_editor() {
+            focus_editor(&editor, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Activity-bar click: collapse the container when the requested view is
+    /// already showing, otherwise show it (or switch the container to it).
+    fn toggle_sidebar_view(
+        &mut self,
+        view: SidebarView,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.root.is_none() {
+            return;
+        }
+        if self.sidebar_visible && self.sidebar_view == view {
+            self.sidebar_visible = false;
+            if let Some(editor) = self.active_editor() {
+                focus_editor(&editor, window, cx);
+            }
+            cx.notify();
+            return;
+        }
+
+        self.sidebar_visible = true;
+        self.sidebar_view = view;
+        match view {
+            SidebarView::Files => {
+                if let Some(editor) = self.active_editor() {
+                    focus_editor(&editor, window, cx);
+                }
+                cx.notify();
+            }
+            SidebarView::Search => self.show_project_search(window, cx),
+        }
+    }
+
+    /// `Ctrl+B`: show or hide the whole left container, keeping the last view.
+    fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.root.is_none() {
+            return;
+        }
+        self.sidebar_visible = !self.sidebar_visible;
+        if !self.sidebar_visible
+            && let Some(editor) = self.active_editor()
+        {
+            focus_editor(&editor, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Start a search after `debounce` milliseconds (or immediately) and
+    /// discard any older response that is still in flight.
+    fn schedule_project_search(&mut self, debounce: bool, cx: &mut Context<Self>) {
+        let Some(root) = self.root.clone() else {
+            return;
+        };
+        // A WSL project is searched inside the distribution, so the local file
+        // index is irrelevant there.
+        let wsl = self
+            .path_map
+            .as_ref()
+            .and_then(|map| map.unix_path(&root).map(|unix| (map.distro.clone(), unix)));
+        let index = self.index.clone();
+
+        let Some(search) = self.project_search.as_mut() else {
+            return;
+        };
+        search.generation += 1;
+        let generation = search.generation;
+        let query = search.input.read(cx).value().to_string();
+        search.selected = 0;
+
+        if query.is_empty() {
+            search.results.clear();
+            search.searching = false;
+            cx.notify();
+            return;
+        }
+        if index.is_none() && wsl.is_none() {
+            // Local search reads the file list; `on_index_ready` reruns the query.
+            search.results.clear();
+            search.searching = false;
+            cx.notify();
+            return;
+        }
+        search.searching = true;
+
+        let opts = SearchOptions {
+            case_sensitive: search.case_sensitive,
+            whole_word: search.whole_word,
+            max_results: PROJECT_SEARCH_LIMIT,
+        };
+        let project_generation = self.project_generation;
+
+        let task = cx.background_spawn(async move {
+            smol::unblock(move || {
+                if debounce {
+                    std::thread::sleep(PROJECT_SEARCH_DEBOUNCE);
+                }
+                match wsl {
+                    Some((distro, unix_root)) => {
+                        project_search::search_wsl(&distro, &unix_root, &query, &opts)
+                    }
+                    None => match index {
+                        Some(index) => project_search::search_local(&root, &index, &query, &opts),
+                        None => Vec::new(),
+                    },
+                }
+            })
+            .await
+        });
+        cx.spawn(async move |this, cx| {
+            let hits = task.await;
+            this.update(cx, |this, cx| {
+                this.on_project_search_ready(project_generation, generation, hits, cx);
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn on_project_search_ready(
+        &mut self,
+        project_generation: u64,
+        generation: u64,
+        hits: Vec<Hit>,
+        cx: &mut Context<Self>,
+    ) {
+        if project_generation != self.project_generation {
+            return;
+        }
+        let Some(search) = self.project_search.as_mut() else {
+            return;
+        };
+        if search.generation != generation {
+            return;
+        }
+        search.results = hits;
+        search.selected = 0;
+        search.searching = false;
+        search.scroll.scroll_to_item(0);
+        cx.notify();
+    }
+
+    fn project_search_move(&mut self, step: isize, cx: &mut Context<Self>) {
+        let Some(search) = self.project_search.as_mut() else {
+            return;
+        };
+        if search.results.is_empty() {
+            return;
+        }
+        let len = search.results.len() as isize;
+        search.selected = (search.selected as isize + step).rem_euclid(len) as usize;
+        let child = search_child_index(&search.results, search.selected);
+        search.scroll.scroll_to_item(child);
+        cx.notify();
+    }
+
+    fn project_search_accept(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.project_search.as_ref().map(|search| search.selected) else {
+            return;
+        };
+        self.project_search_accept_index(index, window, cx);
+    }
+
+    fn project_search_accept_index(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root) = self.root.clone() else {
+            return;
+        };
+        let Some(hit) = self
+            .project_search
+            .as_ref()
+            .and_then(|search| search.results.get(index))
+            .cloned()
+        else {
+            return;
+        };
+
+        let path = root.join(hit.path.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let range = hit_range(&path, hit.line, hit.column);
+        // Keep the search view open, like VS Code: the next hit is one click
+        // away. `open_file_at` moves focus to the editor.
+        self.open_file_at(path, range, window, cx);
+    }
+
+    fn toggle_project_search_case(&mut self, cx: &mut Context<Self>) {
+        if let Some(search) = self.project_search.as_mut() {
+            search.case_sensitive = !search.case_sensitive;
+        }
+        self.schedule_project_search(false, cx);
+    }
+
+    fn toggle_project_search_word(&mut self, cx: &mut Context<Self>) {
+        if let Some(search) = self.project_search.as_mut() {
+            search.whole_word = !search.whole_word;
+        }
+        self.schedule_project_search(false, cx);
     }
 
     fn open_file(&mut self, file: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -1270,6 +1778,367 @@ impl IdeApp {
             )
     }
 
+    /// The quick-open dialog: a query field over a list of fuzzy matches.
+    fn quick_open_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(open) = self.quick_open.as_ref() else {
+            return div().into_any_element();
+        };
+        let theme = cx.theme();
+        let input = open.input.clone();
+        let selected = open.selected;
+        let results = open.results.clone();
+        let scroll = open.scroll.clone();
+
+        let rows: Vec<AnyElement> = results
+            .iter()
+            .enumerate()
+            .map(|(index, found)| {
+                let (icon_name, icon_color) = file_icon(Path::new(&found.path), cx);
+                let spans: Vec<AnyElement> = path_runs(&found.path, &found.positions)
+                    .into_iter()
+                    .map(|(text, matched, is_name)| {
+                        let color = if matched {
+                            theme.blue
+                        } else if is_name {
+                            theme.popover_foreground
+                        } else {
+                            theme.muted_foreground
+                        };
+                        div().text_color(color).child(text).into_any_element()
+                    })
+                    .collect();
+
+                h_flex()
+                    .id(("quick-open-result", index))
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .gap_2()
+                    .items_center()
+                    .cursor_pointer()
+                    .when(index == selected, |row| row.bg(theme.accent))
+                    .hover(|row| row.bg(theme.secondary_hover))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.quick_open_accept_index(index, window, cx);
+                    }))
+                    .child(
+                        Icon::new(icon_name)
+                            .with_size(px(14.))
+                            .text_color(icon_color),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .children(spans),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        let message = if self.index_building {
+            Some("Индексирую файлы…")
+        } else if results.is_empty() {
+            Some("Ничего не найдено")
+        } else {
+            None
+        };
+
+        v_flex()
+            .id("quick-open")
+            .w(relative(0.6))
+            .max_w(px(760.))
+            .max_h(relative(0.5))
+            .overflow_hidden()
+            .bg(theme.popover)
+            .text_color(theme.popover_foreground)
+            .border_1()
+            .border_color(theme.border)
+            .rounded(theme.radius_lg)
+            .shadow_lg()
+            // Capture phase: the query field would otherwise consume Up/Down
+            // (cursor movement) and Enter (submit) before the dialog sees them.
+            .capture_action(cx.listener(|this, _: &MoveUp, _window, cx| {
+                this.quick_open_move(-1, cx);
+                cx.stop_propagation();
+            }))
+            .capture_action(cx.listener(|this, _: &MoveDown, _window, cx| {
+                this.quick_open_move(1, cx);
+                cx.stop_propagation();
+            }))
+            .capture_action(cx.listener(|this, _: &Enter, window, cx| {
+                this.quick_open_accept(window, cx);
+                cx.stop_propagation();
+            }))
+            .capture_action(cx.listener(|this, _: &Escape, window, cx| {
+                this.close_quick_open(window, cx);
+                cx.stop_propagation();
+            }))
+            .child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(Input::new(&input).appearance(false).p_0().w_full()),
+            )
+            .child(
+                v_flex()
+                    .id("quick-open-results")
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_y_scroll()
+                    .track_scroll(&scroll)
+                    .children(rows)
+                    .when_some(message, |list, message| {
+                        list.child(
+                            div().px_3().py_2().child(
+                                Label::new(message)
+                                    .text_sm()
+                                    .text_color(theme.muted_foreground),
+                            ),
+                        )
+                    }),
+            )
+            .child(
+                h_flex()
+                    .px_3()
+                    .py_1()
+                    .gap_3()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .text_color(theme.muted_foreground)
+                    .child(Label::new("↑↓ — выбор").text_xs())
+                    .child(Label::new("Enter — открыть").text_xs())
+                    .child(Label::new("Esc — закрыть").text_xs()),
+            )
+            .into_any_element()
+    }
+
+    /// The project-search view rendered inside the left view container.
+    fn project_search_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(search) = self.project_search.as_ref() else {
+            return div().into_any_element();
+        };
+        let theme = cx.theme();
+        let input = search.input.clone();
+        let selected = search.selected;
+        let case_sensitive = search.case_sensitive;
+        let whole_word = search.whole_word;
+        let results = search.results.clone();
+        let scroll = search.scroll.clone();
+        let query = input.read(cx).value().to_string();
+
+        let mut rows: Vec<AnyElement> = Vec::new();
+        for (group_index, (path, indices)) in group_hits(&results).into_iter().enumerate() {
+            let name = Path::new(&path)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.clone());
+            let (icon_name, icon_color) = file_icon(Path::new(&path), cx);
+            rows.push(
+                h_flex()
+                    .id(("project-search-file", group_index))
+                    .w_full()
+                    .px_2()
+                    .py_1()
+                    .gap_1()
+                    .items_center()
+                    .child(
+                        Icon::new(icon_name)
+                            .with_size(px(13.))
+                            .text_color(icon_color),
+                    )
+                    .child(
+                        div().flex_1().min_w(px(0.)).child(
+                            Label::new(name)
+                                .text_xs()
+                                .truncate()
+                                .text_color(theme.popover_foreground),
+                        ),
+                    )
+                    .child(
+                        Label::new(indices.len().to_string())
+                            .text_xs()
+                            .text_color(theme.muted_foreground),
+                    )
+                    .into_any_element(),
+            );
+
+            for index in indices {
+                let hit = &results[index];
+                let spans: Vec<AnyElement> =
+                    highlight_runs(&hit.text, &query, case_sensitive, whole_word)
+                        .into_iter()
+                        .map(|(text, matched)| {
+                            let color = if matched {
+                                theme.blue
+                            } else {
+                                theme.popover_foreground
+                            };
+                            div().text_color(color).child(text).into_any_element()
+                        })
+                        .collect();
+
+                rows.push(
+                    h_flex()
+                        .id(("project-search-hit", index))
+                        .w_full()
+                        .h(px(22.))
+                        .pl(px(22.))
+                        .pr_2()
+                        .gap_2()
+                        .items_center()
+                        .cursor_pointer()
+                        .when(index == selected, |row| row.bg(theme.accent))
+                        .hover(|row| row.bg(theme.secondary_hover))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.project_search_accept_index(index, window, cx);
+                        }))
+                        .child(
+                            div().w(px(34.)).flex_shrink_0().flex().justify_end().child(
+                                Label::new(hit.line.to_string())
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground),
+                            ),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .overflow_hidden()
+                                .text_xs()
+                                .font_family(theme.mono_font_family.clone())
+                                .children(spans),
+                        )
+                        .into_any_element(),
+                );
+            }
+        }
+
+        let message = if search.searching {
+            "Ищу…".to_string()
+        } else if self.index.is_none() && self.index_building {
+            "Индексирую файлы…".to_string()
+        } else if results.is_empty() {
+            if query.is_empty() {
+                "Введите запрос".to_string()
+            } else {
+                "Ничего не найдено".to_string()
+            }
+        } else {
+            results_label(results.len())
+        };
+
+        let header = h_flex()
+            .h(px(38.))
+            .px_3()
+            .flex_shrink_0()
+            .items_center()
+            .gap_1()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                Label::new("ПОИСК ПО ПРОЕКТУ")
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(theme.muted_foreground),
+            )
+            .child(div().flex_1())
+            .child(
+                Button::new("project-search-close")
+                    .icon(IconName::Close)
+                    .ghost()
+                    .small()
+                    .tooltip("Закрыть (Esc)")
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.close_project_search(window, cx)),
+                    ),
+            );
+
+        let query_row = h_flex()
+            .px_2()
+            .py_2()
+            .gap_1()
+            .flex_shrink_0()
+            .items_center()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(Input::new(&input).cleanable(true)),
+            )
+            .child(
+                Button::new("project-search-case")
+                    .label("Aa")
+                    .small()
+                    .ghost()
+                    .selected(case_sensitive)
+                    .toggled(case_sensitive)
+                    .tooltip("Учитывать регистр")
+                    .on_click(
+                        cx.listener(|this, _, _window, cx| this.toggle_project_search_case(cx)),
+                    ),
+            )
+            .child(
+                Button::new("project-search-word")
+                    .label("Слово")
+                    .small()
+                    .ghost()
+                    .selected(whole_word)
+                    .toggled(whole_word)
+                    .tooltip("Слово целиком")
+                    .on_click(
+                        cx.listener(|this, _, _window, cx| this.toggle_project_search_word(cx)),
+                    ),
+            );
+
+        v_flex()
+            .id("project-search-panel")
+            .w_full()
+            .h_full()
+            .flex_shrink_0()
+            .bg(theme.sidebar)
+            // Capture phase: the query field would otherwise consume Up/Down
+            // and Enter before the result list sees them.
+            .capture_action(cx.listener(|this, _: &MoveUp, _window, cx| {
+                this.project_search_move(-1, cx);
+                cx.stop_propagation();
+            }))
+            .capture_action(cx.listener(|this, _: &MoveDown, _window, cx| {
+                this.project_search_move(1, cx);
+                cx.stop_propagation();
+            }))
+            .capture_action(cx.listener(|this, _: &Enter, window, cx| {
+                this.project_search_accept(window, cx);
+                cx.stop_propagation();
+            }))
+            .capture_action(cx.listener(|this, _: &Escape, window, cx| {
+                this.close_project_search(window, cx);
+                cx.stop_propagation();
+            }))
+            .child(header)
+            .child(query_row)
+            .child(
+                div().px_3().pb_2().flex_shrink_0().child(
+                    Label::new(message)
+                        .text_xs()
+                        .text_color(theme.muted_foreground),
+                ),
+            )
+            .child(
+                v_flex()
+                    .id("project-search-results")
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_y_scroll()
+                    .track_scroll(&scroll)
+                    .children(rows),
+            )
+            .into_any_element()
+    }
+
     fn terminal_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let label = self
             .terminal
@@ -1435,38 +2304,30 @@ impl IdeApp {
                 })
         });
 
-        let mut sidebar = v_flex()
-            .w(px(280.))
-            .h_full()
-            .bg(cx.theme().sidebar)
-            .border_r_1()
-            .border_color(cx.theme().border)
-            .child(
-                h_flex()
-                    .h(px(38.))
-                    .px_3()
-                    .items_center()
-                    .gap_1()
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .child(
-                        Label::new("ПРОЕКТ")
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(cx.theme().muted_foreground),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        Button::new("sidebar-open-folder")
-                            .icon(IconName::FolderOpen)
-                            .ghost()
-                            .small()
-                            .tooltip("Открыть папку…")
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.pick_folder(window, cx)),
-                            ),
-                    ),
-            );
+        let mut sidebar = v_flex().w_full().h_full().bg(cx.theme().sidebar).child(
+            h_flex()
+                .h(px(38.))
+                .px_3()
+                .items_center()
+                .gap_1()
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .child(
+                    Label::new("ПРОЕКТ")
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(cx.theme().muted_foreground),
+                )
+                .child(div().flex_1())
+                .child(
+                    Button::new("sidebar-open-folder")
+                        .icon(IconName::FolderOpen)
+                        .ghost()
+                        .small()
+                        .tooltip("Открыть папку…")
+                        .on_click(cx.listener(|this, _, window, cx| this.pick_folder(window, cx))),
+                ),
+        );
 
         let wsl_buttons = self.wsl_buttons(cx);
         if !wsl_buttons.is_empty() {
@@ -1481,6 +2342,105 @@ impl IdeApp {
         }
 
         sidebar.child(div().flex_1().min_h(px(0.)).child(tree_view))
+    }
+
+    /// The narrow icon strip left of the view container, VS Code style.
+    fn activity_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let files_active = self.sidebar_visible && self.sidebar_view == SidebarView::Files;
+        let search_active = self.sidebar_visible && self.sidebar_view == SidebarView::Search;
+
+        v_flex()
+            .w(px(44.))
+            .h_full()
+            .flex_shrink_0()
+            .items_center()
+            .gap_1()
+            .py_2()
+            .bg(cx.theme().sidebar)
+            .border_r_1()
+            .border_color(cx.theme().border)
+            .child(
+                self.activity_item(IconName::Files, files_active, cx)
+                    .id("activity-files")
+                    .tooltip(|window, cx| Tooltip::new("Файлы (Ctrl+B)").build(window, cx))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_sidebar_view(SidebarView::Files, window, cx)
+                    })),
+            )
+            .child(
+                self.activity_item(IconName::Search, search_active, cx)
+                    .id("activity-search")
+                    .tooltip(|window, cx| Tooltip::new("Поиск (Ctrl+Shift+F)").build(window, cx))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_sidebar_view(SidebarView::Search, window, cx)
+                    })),
+            )
+            .child(
+                self.activity_item(IconName::Terminal, self.terminal_visible, cx)
+                    .id("activity-terminal")
+                    .tooltip(|window, cx| Tooltip::new("Терминал (Ctrl+`)").build(window, cx))
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_terminal(window, cx))),
+            )
+            .into_any_element()
+    }
+
+    /// One 36×36 activity-bar button: icon, hover, and a left accent stripe
+    /// while its view is showing.
+    fn activity_item(&self, icon: IconName, active: bool, cx: &mut Context<Self>) -> Div {
+        let theme = cx.theme();
+        let color = if active {
+            theme.popover_foreground
+        } else {
+            theme.muted_foreground
+        };
+
+        let mut item = div()
+            .relative()
+            .w(px(36.))
+            .h(px(36.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(6.))
+            .cursor_pointer()
+            .hover(|style| style.bg(theme.secondary_hover))
+            .child(Icon::new(icon).with_size(px(20.)).text_color(color));
+
+        if active {
+            item = item.bg(theme.sidebar_accent).child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top(px(7.))
+                    .bottom(px(7.))
+                    .w(px(2.))
+                    .rounded_full()
+                    .bg(theme.blue),
+            );
+        }
+        item
+    }
+
+    /// The fixed-width container between the activity bar and the editor.
+    fn view_container(&self, cx: &mut Context<Self>) -> AnyElement {
+        let width = match self.sidebar_view {
+            SidebarView::Files => 300.,
+            SidebarView::Search => 360.,
+        };
+        let content: AnyElement = match self.sidebar_view {
+            SidebarView::Files => self.sidebar(cx).into_any_element(),
+            SidebarView::Search => self.project_search_panel(cx),
+        };
+
+        div()
+            .w(px(width))
+            .h_full()
+            .flex_shrink_0()
+            .bg(cx.theme().sidebar)
+            .border_r_1()
+            .border_color(cx.theme().border)
+            .child(content)
+            .into_any_element()
     }
 
     fn wsl_buttons(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -1530,6 +2490,23 @@ impl Render for IdeApp {
             .terminal_visible
             .then(|| self.terminal_panel(cx).into_any_element());
 
+        let quick_open: Option<AnyElement> = self.quick_open.is_some().then(|| {
+            div()
+                .id("quick-open-backdrop")
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .flex()
+                .items_start()
+                .justify_center()
+                .pt(px(72.))
+                .bg(cx.theme().overlay)
+                .occlude()
+                .child(self.quick_open_overlay(cx))
+                .into_any_element()
+        });
+
         let content: AnyElement = if self.root.is_some() {
             let active_editor = self
                 .active
@@ -1557,19 +2534,19 @@ impl Render for IdeApp {
                     .into_any_element()
             };
 
-            h_flex()
-                .flex_1()
-                .min_h(px(0.))
-                .child(self.sidebar(cx))
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .h_full()
-                        .child(self.editor_tabs(cx))
-                        .child(pane),
-                )
-                .into_any_element()
+            let mut main = h_flex().flex_1().min_h(px(0.)).child(self.activity_bar(cx));
+            if self.sidebar_visible {
+                main = main.child(self.view_container(cx));
+            }
+            main.child(
+                v_flex()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .h_full()
+                    .child(self.editor_tabs(cx))
+                    .child(pane),
+            )
+            .into_any_element()
         } else {
             v_flex()
                 .flex_1()
@@ -1593,6 +2570,12 @@ impl Render for IdeApp {
             .on_action(cx.listener(|this, _: &OpenProject, window, cx| {
                 this.pick_folder(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &QuickOpen, window, cx| {
+                this.toggle_quick_open(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ProjectSearch, window, cx| {
+                this.show_project_search(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &SaveFile, _window, cx| {
                 this.save_active(cx);
             }))
@@ -1608,9 +2591,13 @@ impl Render for IdeApp {
             .on_action(cx.listener(|this, _: &ToggleTerminal, window, cx| {
                 this.toggle_terminal(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &ToggleSidebar, window, cx| {
+                this.toggle_sidebar(window, cx);
+            }))
             .child(self.title_bar(cx))
             .child(content)
             .children(terminal)
+            .children(quick_open)
             .child(StatusBar::new().left(Label::new(self.status.clone())))
     }
 }
@@ -1828,6 +2815,112 @@ fn file_icon(path: &Path, cx: &App) -> (IconName, Hsla) {
     }
 }
 
+/// Split a quick-open path into `(text, matched, is_file_name)` runs so the
+/// directory can be muted, the file name brightened and matched characters
+/// highlighted without a text-span API.
+fn path_runs(path: &str, positions: &[usize]) -> Vec<(String, bool, bool)> {
+    let chars: Vec<char> = path.chars().collect();
+    let name_start = chars
+        .iter()
+        .rposition(|ch| *ch == '/')
+        .map_or(0, |index| index + 1);
+
+    let mut runs: Vec<(String, bool, bool)> = Vec::new();
+    for (index, ch) in chars.iter().enumerate() {
+        let matched = positions.contains(&index);
+        let is_name = index >= name_start;
+        match runs.last_mut() {
+            Some((text, run_matched, run_name))
+                if *run_matched == matched && *run_name == is_name =>
+            {
+                text.push(*ch);
+            }
+            _ => runs.push((ch.to_string(), matched, is_name)),
+        }
+    }
+    runs
+}
+
+/// Group flat hits by file, preserving the order of first appearance.
+fn group_hits(results: &[Hit]) -> Vec<(String, Vec<usize>)> {
+    let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+    for (index, hit) in results.iter().enumerate() {
+        match groups.iter_mut().find(|(path, _)| *path == hit.path) {
+            Some((_, indices)) => indices.push(index),
+            None => groups.push((hit.path.clone(), vec![index])),
+        }
+    }
+    groups
+}
+
+/// Child index (file headers included) of the selected result, for scrolling.
+fn search_child_index(results: &[Hit], selected: usize) -> usize {
+    let mut child = 0;
+    for (_, indices) in group_hits(results) {
+        child += 1; // file header
+        if let Some(position) = indices.iter().position(|index| *index == selected) {
+            return child + position;
+        }
+        child += indices.len();
+    }
+    0
+}
+
+/// Russian label for the number of results: 1 результат, 2–4 результата,
+/// 5+ результатов (11–14 — результатов).
+fn results_label(count: usize) -> String {
+    let last_two = count % 100;
+    let last = count % 10;
+    let word = if (11..=14).contains(&last_two) {
+        "результатов"
+    } else {
+        match last {
+            1 => "результат",
+            2..=4 => "результата",
+            _ => "результатов",
+        }
+    };
+    format!("{count} {word}")
+}
+
+/// Split a result line into `(text, matched)` runs so the match can be
+/// highlighted without a text-span API.
+fn highlight_runs(
+    text: &str,
+    query: &str,
+    case_sensitive: bool,
+    whole_word: bool,
+) -> Vec<(String, bool)> {
+    let Some((start, end)) = project_search::find_match(text, query, case_sensitive, whole_word)
+    else {
+        return vec![(text.to_string(), false)];
+    };
+
+    let mut runs = Vec::new();
+    if start > 0 {
+        runs.push((text[..start].to_string(), false));
+    }
+    runs.push((text[start..end].to_string(), true));
+    if end < text.len() {
+        runs.push((text[end..].to_string(), false));
+    }
+    runs
+}
+
+/// LSP range for a 1-based line and character column, converting the column to
+/// UTF-16 code units as the protocol requires.
+fn hit_range(path: &Path, line: u32, column: u32) -> Option<lsp_types::Range> {
+    let text = fs::read_to_string(path).ok()?;
+    let line_text = text.lines().nth(line.saturating_sub(1) as usize)?;
+    let units: usize = line_text
+        .chars()
+        .take(column.saturating_sub(1) as usize)
+        .map(|ch| ch.len_utf16())
+        .sum();
+    let position = lsp_types::Position::new(line.saturating_sub(1), units as u32);
+    Some(lsp_types::Range::new(position, position))
+}
+
 fn ai_enabled() -> bool {
     ["IDE_AI_MODEL", "IDE_AI_BASE_URL", "IDE_AI_API_KEY"]
         .iter()
@@ -1884,7 +2977,11 @@ fn find_source_file(root: &Path, max_depth: usize) -> Option<PathBuf> {
 mod tests {
     // Import only what the tests need: `use super::*` would also pull in the
     // GPUI `#[test]` macro and shadow the built-in attribute.
-    use super::{Rope, change_between, lsp_position_to_char, write_atomic};
+    use super::{
+        Rope, change_between, group_hits, highlight_runs, lsp_position_to_char, path_runs,
+        results_label, search_child_index, write_atomic,
+    };
+    use corvus_core::project_search::Hit;
     use std::{fs, path::PathBuf};
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -1927,6 +3024,19 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty(), "temporary file was not cleaned up");
         fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn splits_path_runs_for_highlighting() {
+        let runs = path_runs("src/app.rs", &[4, 5, 6]);
+        assert_eq!(
+            runs,
+            vec![
+                ("src/".to_string(), false, false),
+                ("app".to_string(), true, true),
+                (".rs".to_string(), false, true),
+            ]
+        );
     }
 
     #[test]
@@ -1976,5 +3086,68 @@ mod tests {
         let position = lsp_position_to_char(&rope, &lsp_types::Position::new(0, 3));
         assert_eq!(position.line, 0);
         assert_eq!(position.character, 2);
+    }
+
+    fn hit(path: &str, line: u32) -> Hit {
+        Hit {
+            path: path.to_string(),
+            line,
+            column: 1,
+            text: String::new(),
+        }
+    }
+
+    #[test]
+    fn groups_hits_by_file_and_counts_headers_for_scrolling() {
+        let results = vec![hit("src/a.rs", 1), hit("src/b.rs", 2), hit("src/a.rs", 3)];
+
+        let groups = group_hits(&results);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].0, "src/a.rs");
+        assert_eq!(groups[0].1, vec![0, 2]);
+        assert_eq!(groups[1].1, vec![1]);
+
+        // Children: header(a), hit0, hit2, header(b), hit1.
+        assert_eq!(search_child_index(&results, 0), 1);
+        assert_eq!(search_child_index(&results, 2), 2);
+        assert_eq!(search_child_index(&results, 1), 4);
+    }
+
+    #[test]
+    fn highlights_the_matched_run_case_insensitively() {
+        let runs = highlight_runs("let Needle = 1;", "needle", false, false);
+        assert_eq!(
+            runs,
+            vec![
+                ("let ".to_string(), false),
+                ("Needle".to_string(), true),
+                (" = 1;".to_string(), false),
+            ]
+        );
+        assert_eq!(
+            highlight_runs("nothing here", "needle", false, false),
+            vec![("nothing here".to_string(), false)]
+        );
+    }
+
+    #[test]
+    fn pluralises_result_counts() {
+        for (count, expected) in [
+            (0usize, "0 результатов"),
+            (1, "1 результат"),
+            (2, "2 результата"),
+            (4, "4 результата"),
+            (5, "5 результатов"),
+            (11, "11 результатов"),
+            (12, "12 результатов"),
+            (14, "14 результатов"),
+            (21, "21 результат"),
+            (22, "22 результата"),
+            (25, "25 результатов"),
+            (101, "101 результат"),
+            (111, "111 результатов"),
+        ] {
+            assert_eq!(results_label(count), expected);
+        }
     }
 }

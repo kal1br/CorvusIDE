@@ -31,18 +31,32 @@ fn main() {
             let menus = vec![
                 Menu::new("Файл").items([
                     MenuItem::action("Открыть проект…", app::OpenProject),
+                    MenuItem::action("Быстрое открытие…", app::QuickOpen),
                     MenuItem::action("Сохранить", app::SaveFile),
                     MenuItem::action("Закрыть вкладку", app::CloseTab),
                 ]),
-                Menu::new("Вид").items([MenuItem::action("Терминал", app::ToggleTerminal)]),
+                Menu::new("Вид").items([
+                    MenuItem::action("Проводник", app::ToggleSidebar),
+                    MenuItem::action("Поиск по проекту…", app::ProjectSearch),
+                    MenuItem::action("Терминал", app::ToggleTerminal),
+                ]),
             ];
             GlobalState::global_mut(cx).set_app_menus(menus.into_iter().map(Menu::owned).collect());
             cx.bind_keys([
                 KeyBinding::new("ctrl-o", app::OpenProject, None),
+                KeyBinding::new("ctrl-p", app::QuickOpen, None),
+                // Russian layout: the same physical key types `п`.
+                KeyBinding::new("ctrl-п", app::QuickOpen, None),
+                KeyBinding::new("ctrl-shift-f", app::ProjectSearch, None),
+                // Russian layout: the same physical key types `п` on some layouts.
+                KeyBinding::new("ctrl-shift-п", app::ProjectSearch, None),
                 KeyBinding::new("ctrl-s", app::SaveFile, None),
                 KeyBinding::new("ctrl-w", app::CloseTab, None),
                 KeyBinding::new("ctrl-tab", app::NextTab, None),
                 KeyBinding::new("ctrl-shift-tab", app::PrevTab, None),
+                KeyBinding::new("ctrl-b", app::ToggleSidebar, None),
+                // Russian layout: the same physical key types `б`.
+                KeyBinding::new("ctrl-б", app::ToggleSidebar, None),
                 KeyBinding::new("ctrl-`", app::ToggleTerminal, None),
                 // Russian layout: the same physical key types `ё`.
                 KeyBinding::new("ctrl-ё", app::ToggleTerminal, None),
