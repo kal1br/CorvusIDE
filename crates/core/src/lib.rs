@@ -1,4 +1,4 @@
-//! `ide-core` holds everything that does **not** depend on the GUI toolkit:
+//! `corvus-core` holds everything that does **not** depend on the GUI toolkit:
 //!
 //! * [`lsp`] — a small, dependency-light Language Server Protocol client over stdio.
 //! * [`ai`] — a provider-agnostic interface for inline completion and chat

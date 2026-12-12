@@ -1,4 +1,4 @@
-//! Bridges the synchronous `ide-core` LSP client and AI model into the GPUI
+//! Bridges the synchronous `corvus-core` LSP client and AI model into the GPUI
 //! editor provider traits.
 //!
 //! Provider methods return `Task`, so every blocking call is pushed onto
@@ -6,16 +6,18 @@
 
 use std::sync::Arc;
 
+use corvus_core::ai::{CompletionRequest, LanguageModel};
+use corvus_core::lsp::LspClient;
 use gpui_kit::component::input::{
     CompletionProvider, DefinitionProvider, HoverProvider, Position, Rope, RopeExt,
 };
 use gpui_kit::*;
-use ide_core::ai::{CompletionRequest, LanguageModel};
-use ide_core::lsp::LspClient;
 use lsp_types::{
     CompletionContext, CompletionResponse, GotoDefinitionResponse, InlineCompletionContext,
     InlineCompletionItem, InlineCompletionResponse, InsertTextFormat, LocationLink,
 };
+
+use crate::workspace::WslPathMap;
 
 #[derive(Clone)]
 pub struct LspProviders {
@@ -25,6 +27,9 @@ pub struct LspProviders {
     /// `None` when AI is disabled/unconfigured; inline completion then returns
     /// an empty result instead of hitting a network endpoint.
     pub model: Option<Arc<dyn LanguageModel>>,
+    /// Set for WSL projects: maps Linux URIs returned by the server back to the
+    /// Windows UNC paths the UI understands.
+    pub path_map: Option<WslPathMap>,
 }
 
 impl LspProviders {
@@ -132,6 +137,7 @@ impl DefinitionProvider for LspProviders {
         let position = Self::position(rope, offset);
         let client = self.client.clone();
         let uri = self.uri.clone();
+        let path_map = self.path_map.clone();
 
         cx.background_spawn(async move {
             let value =
@@ -143,7 +149,7 @@ impl DefinitionProvider for LspProviders {
                 None => Vec::new(),
                 Some(GotoDefinitionResponse::Scalar(location)) => {
                     vec![LocationLink {
-                        target_uri: location.uri,
+                        target_uri: windows_uri(&path_map, location.uri),
                         target_range: location.range,
                         target_selection_range: location.range,
                         origin_selection_range: None,
@@ -152,16 +158,32 @@ impl DefinitionProvider for LspProviders {
                 Some(GotoDefinitionResponse::Array(locations)) => locations
                     .into_iter()
                     .map(|location| LocationLink {
-                        target_uri: location.uri,
+                        target_uri: windows_uri(&path_map, location.uri),
                         target_range: location.range,
                         target_selection_range: location.range,
                         origin_selection_range: None,
                     })
                     .collect(),
-                Some(GotoDefinitionResponse::Link(links)) => links,
+                Some(GotoDefinitionResponse::Link(links)) => links
+                    .into_iter()
+                    .map(|mut link| {
+                        link.target_uri = windows_uri(&path_map, link.target_uri);
+                        link
+                    })
+                    .collect(),
             };
 
             Ok(links)
         })
     }
+}
+
+/// Map a Linux `file://` URI from the server to the Windows UNC URI.
+fn windows_uri(path_map: &Option<WslPathMap>, uri: lsp_types::Uri) -> lsp_types::Uri {
+    let Some(map) = path_map else {
+        return uri;
+    };
+    map.windows_uri(uri.as_str())
+        .and_then(|uri| uri.parse().ok())
+        .unwrap_or(uri)
 }

@@ -5,8 +5,8 @@
 
 use std::{fs, path::PathBuf, thread, time::Duration};
 
-use ide_core::lsp::LspClient;
-use ide_core::project::find_in_path;
+use corvus_core::lsp::LspClient;
+use corvus_core::project::find_in_path;
 
 const MOCK_SERVER: &str = r#"
 import sys, json

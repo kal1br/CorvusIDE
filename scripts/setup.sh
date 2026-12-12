@@ -43,7 +43,7 @@ fi
 
 echo
 echo "==> Done. Next:"
-echo "    cargo test -p ide-core"
+echo "    cargo test -p corvus-core"
 echo "    bash scripts/run.sh"
 echo
 echo "    WSLg check:  echo \$DISPLAY \$WAYLAND_DISPLAY"

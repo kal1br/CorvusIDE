@@ -13,7 +13,7 @@ FILE="${2:-}"
 echo "==> root: $ROOT"
 if [[ -n "$FILE" ]]; then
   echo "==> file: $FILE"
-  cargo run -p ide -- "$ROOT" "$FILE"
+  cargo run -p corvus-ide -- "$ROOT" "$FILE"
 else
-  cargo run -p ide -- "$ROOT"
+  cargo run -p corvus-ide -- "$ROOT"
 fi

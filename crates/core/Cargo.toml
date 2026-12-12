@@ -1,9 +1,9 @@
 [package]
-name = "ide-core"
+name = "corvus-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Language-agnostic LSP client and AI provider abstraction for the ide spike."
+description = "CorvusIDE core: language-agnostic LSP client and AI provider abstraction."
 
 [dependencies]
 serde.workspace = true

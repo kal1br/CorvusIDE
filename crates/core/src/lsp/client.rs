@@ -49,9 +49,27 @@ struct Inner {
 impl LspClient {
     /// Spawn a language server process. `root` becomes its working directory.
     pub fn spawn(command: &str, args: &[String], root: &Path) -> Result<Self> {
-        let mut child = Command::new(command)
-            .args(args)
-            .current_dir(root)
+        let mut command = Command::new(command);
+        command.args(args).current_dir(root);
+        Self::spawn_command(command)
+    }
+
+    /// Spawn an already configured process.
+    ///
+    /// Used when the server is not a local executable: for example, a WSL
+    /// project launches `wsl.exe` with a Linux working directory and execs
+    /// `gopls`, so there is no Windows-side working directory.
+    pub fn spawn_command(mut command: Command) -> Result<Self> {
+        // The IDE is a GUI app; console children such as `wsl.exe`, `gopls`
+        // or `phpactor` must not open a terminal window on Windows.
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -128,11 +146,16 @@ impl LspClient {
         let root_uri = Url::from_directory_path(root)
             .map_err(|_| Error::Protocol(format!("invalid root path: {}", root.display())))?
             .to_string();
+        self.initialize_with_root_uri(&root_uri)
+    }
 
+    /// `initialize` with a pre-built `rootUri` (needed for remote workspaces,
+    /// where the server sees a different path than the UI).
+    pub fn initialize_with_root_uri(&self, root_uri: &str) -> Result<Value> {
         let params = json!({
             "processId": std::process::id(),
-            "clientInfo": { "name": "ide-spike", "version": env!("CARGO_PKG_VERSION") },
-            "rootUri": root_uri.clone(),
+            "clientInfo": { "name": "CorvusIDE", "version": env!("CARGO_PKG_VERSION") },
+            "rootUri": root_uri,
             "workspaceFolders": [ { "uri": root_uri, "name": "root" } ],
             "capabilities": {
                 "textDocument": {
@@ -355,6 +378,22 @@ fn answer_server_request(message: &Value) -> Value {
 
 impl Drop for Inner {
     fn drop(&mut self) {
+        // Ask the server to exit before killing the transport. Some servers
+        // (phpactor) do not exit on EOF, and killing `wsl.exe` on Windows does
+        // not propagate to the Linux process inside the distribution.
+        let shutdown = json!({
+            "jsonrpc": "2.0",
+            "id": 0,
+            "method": "shutdown",
+            "params": null
+        })
+        .to_string();
+        let _ = self.outbound.send(encode_message(shutdown.as_bytes()));
+        let _ = self
+            .outbound
+            .send(encode_message(br#"{"jsonrpc":"2.0","method":"exit"}"#));
+        std::thread::sleep(Duration::from_millis(50));
+
         if let Ok(mut child) = self.child.lock() {
             let _ = child.kill();
             let _ = child.wait();

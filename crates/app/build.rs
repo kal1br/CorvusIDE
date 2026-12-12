@@ -1,0 +1,20 @@
+//! Embed the application icon into the Windows executable.
+//!
+//! GPUI's Windows backend loads icon resource `1` from the module for the
+//! window class, so this also becomes the title-bar/taskbar icon.
+
+fn main() {
+    println!("cargo:rerun-if-changed=resources/windows/app.rc");
+    println!("cargo:rerun-if-changed=resources/windows/app.ico");
+
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
+
+    embed_resource::compile(
+        "resources/windows/app.rc",
+        embed_resource::ParamsIncludeDirs(["resources/windows"]),
+    )
+    .manifest_optional()
+    .expect("failed to embed the Windows icon resource");
+}

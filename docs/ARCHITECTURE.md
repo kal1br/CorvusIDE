@@ -4,14 +4,14 @@
 
 ```
 ┌─────────────────────────────────────────────┐
-│                 ide (GPUI)                  │
+│              corvus-ide (GPUI)              │
 │  EditorState ← провайдеры ← LspProviders    │
 │        │                        │           │
 │        └──────── статус/диагностика ◄───────┘
 └───────────────────────┬─────────────────────┘
                         │ Arc
 ┌───────────────────────▼─────────────────────┐
-│              ide-core (без GUI)             │
+│              corvus-core (без GUI)          │
 │  lsp::LspClient     ai::LanguageModel       │
 │  project::Language  project::server_for     │
 └───────────────────────┬─────────────────────┘
@@ -19,7 +19,7 @@
                  gopls · phpactor · LLM API
 ```
 
-`ide-core` не зависит от GPUI. Это даёт:
+`corvus-core` не зависит от GPUI. Это даёт:
 - сборку и юнит-тесты без X11/Wayland/GPU;
 - возможность позже вынести в отдельный процесс/IPC;
 - переиспользование в CLI/тестах.
@@ -56,7 +56,7 @@ trait LanguageModel: Send + Sync {
 - `build_model(&AiConfig)` — фабрика по `ProviderKind`.
 - В редакторе inline-completion включён только если заданы `IDE_AI_*`.
 
-Провайдеры не знают о GPUI; `LspProviders` (в `ide`) — единственное место
+Провайдеры не знают о GPUI; `LspProviders` (в `corvus-ide`) — единственное место
 склейки, и оно гоняет блокирующие вызовы через `smol::unblock`.
 
 ## Поток данных в редакторе
@@ -64,6 +64,38 @@ trait LanguageModel: Send + Sync {
 1. `InputEvent` → `IdeApp::on_edit` → `textDocument/didChange` (полный текст).
 2. Провайдер completion/hover/definition → `background_spawn` → LSP-запрос.
 3. `render` сравнивает хэш диагностик и обновляет `EditorState::diagnostics_mut()`.
+
+## WSL: текущее состояние и цель
+
+Windows-сборка работает с WSL-проектом напрямую через UNC
+(`\\wsl.localhost\<distro>\...`): дерево и открытие файлов идут через
+`std::fs`.
+
+LSP для WSL уже подключён без отдельного агента: приложение запускает
+
+```
+wsl.exe -d <distro> --cd <linux-root> -- /usr/bin/env PATH=... <gopls|phpactor>
+```
+
+и общается с сервером по stdio. `WslPathMap` переводит пути
+(`\\wsl.localhost\Ubuntu\home\...` ↔ `/home/...`) и `file://` URI в обе
+стороны; диагностика и ответы сервера приходят с Linux-URI, а переходы
+отдаются UI как UNC-URI. Сервер ищется по кандидатным путям
+(`~/go/bin`, `~/.config/composer/vendor/bin`, `/usr/local/bin`, ...) через
+UNC-проверку `is_file`.
+
+Целевая схема — вынести и файловые операции в агент внутри дистрибутива,
+чтобы не ходить в 9P по горячим путям:
+
+```
+Windows: GPUI + буферы          WSL: corvus-agent
+        │  JSON-RPC (stdio)           │  FS, watcher, git, rg
+        └────────────────────────────►│  gopls, phpactor, shell
+```
+
+UI остаётся нативным, ввод и отрисовка не пересекают границу. Через RPC идут
+только изменения документа (debounce), диагностика и ответы LSP. Для этого в
+`corvus-core` появятся `Transport` (local/remote) и расширенный `PathMap`.
 
 ## Осознанные упрощения спайка
 

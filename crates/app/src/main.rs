@@ -1,22 +1,50 @@
+// Release builds on Windows are GUI apps: double-clicking the .exe should not
+// open a console window. Debug builds keep the console for logs.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 // Allow `use gpui::...` in modules, mirroring the upstream examples.
 extern crate gpui_kit as gpui;
 
 mod app;
 mod languages;
 mod providers;
+mod workspace;
 
-use gpui_kit::assets::Assets;
+use gpui_kit::assets::AllAssets;
+use gpui_kit::component::global_state::GlobalState;
 use gpui_kit::*;
 
 fn main() {
-    gpui_kit::application().with_assets(Assets).run(move |cx| {
-        // Must run before any component is used.
-        gpui_kit::init(cx);
-        cx.activate(true);
+    gpui_kit::application()
+        .with_assets(AllAssets)
+        .run(move |cx| {
+            // Must run before any component is used.
+            gpui_kit::init(cx);
+            gpui_kit::component::theme::Theme::change(
+                gpui_kit::component::theme::ThemeMode::Dark,
+                None,
+                cx,
+            );
 
-        gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-            cx.new(|cx| app::IdeApp::new(window, cx))
-        })
-        .detach_and_log_err(cx);
-    });
+            let menus = vec![
+                Menu::new("Файл").items([MenuItem::action("Открыть проект…", app::OpenProject)]),
+            ];
+            GlobalState::global_mut(cx).set_app_menus(menus.into_iter().map(Menu::owned).collect());
+            cx.bind_keys([KeyBinding::new("ctrl-o", app::OpenProject, None)]);
+
+            cx.activate(true);
+
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Maximized(Bounds::maximized(None, cx))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("CorvusIDE".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            gpui_kit::open_window(options, cx, |window, cx| {
+                cx.new(|cx| app::IdeApp::new(window, cx))
+            })
+            .detach_and_log_err(cx);
+        });
 }

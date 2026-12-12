@@ -1,9 +1,11 @@
-# ide
+# CorvusIDE
 
-Быстрый, лёгкий, AI-native редактор кода для **PHP** и **Go** на Rust + [GPUI Kit](https://gpui-kit.com).
+CorvusIDE — быстрый, лёгкий, AI-native редактор кода для **PHP** и **Go** на Rust + [GPUI Kit](https://gpui-kit.com).
 
-> Статус: **технический спайк (Фаза 0)**. Ядро (`ide-core`) собирается и покрыто тестами.
+> Статус: **технический спайк (Фаза 0)**. Ядро (`corvus-core`) собирается и покрыто тестами.
 > GPUI-шелл собирается, запускается под WSLg и работает с реальными `gopls` и `phpactor`.
+> Добавлены выбор проекта (Windows / WSL), дерево файлов и LSP для WSL-проектов
+> (сервер запускается внутри дистрибутива через `wsl.exe`).
 > Цель спайка — доказать жизнеспособность связки «GPUI-редактор + реальный language server + AI-провайдер».
 
 ![Скриншот редактора](docs/screenshot.png)
@@ -11,10 +13,10 @@
 ## Что внутри
 
 ```
-projects/ide
+CorvusIDE
 ├── crates/
-│   ├── core/          # ide-core: LSP-клиент, AI-абстракция, детект языков (без GUI)
-│   └── app/           # ide: GPUI-приложение (редактор, провайдеры, статус-бар)
+│   ├── core/          # corvus-core: LSP-клиент, AI-абстракция, детект языков (без GUI)
+│   └── app/           # corvus-ide: GPUI-приложение (редактор, провайдеры, статус-бар)
 ├── examples/
 │   ├── sample-go/     # тестовый Go-проект (go.mod)
 │   └── sample-php/    # тестовый PHP-проект (composer.json)
@@ -31,6 +33,9 @@ projects/ide
 
 - Rust (stable, edition 2024) — ставится через `rustup`.
 - Системные библиотеки для GPUI (см. `scripts/setup.sh`).
+- Windows: toolchain `x86_64-pc-windows-msvc` и Visual Studio Build Tools
+  («Desktop development with C++», включая Windows SDK — нужен `rc.exe`).
+- Для WSL-проектов на Windows: WSL 2 и хотя бы один дистрибутив.
 - Для языка:
   - Go: `gopls` (`go install golang.org/x/tools/gopls@latest`)
   - PHP: `phpactor` (`composer global require phpactor/phpactor`) — MIT-лицензия.
@@ -39,7 +44,7 @@ projects/ide
 
 ```bash
 bash scripts/setup.sh          # один раз: системные пакеты + rustup + подсказки по LSP
-cargo test -p ide-core         # тесты ядра (без GUI)
+cargo test -p corvus-core         # тесты ядра (без GUI)
 bash scripts/run.sh            # запуск на examples/sample-go
 ```
 
@@ -49,9 +54,52 @@ bash scripts/run.sh            # запуск на examples/sample-go
 bash scripts/run.sh /path/to/project /path/to/project/main.go
 ```
 
+### Windows и проекты в WSL
+
+Сборка под Windows возможна на той же GPUI-базе (DirectX). Собирайте в
+Windows-нативной директории, а не через `\\wsl$\...`, иначе `target/` будет
+жить на медленной 9P-файловой системе:
+
+```powershell
+# в PowerShell / cmd
+cd C:\src\CorvusIDE
+cargo run -p corvus-ide
+```
+
+Без аргументов открывается экран приветствия (окно сразу развёрнуто):
+
+- **Файл → Открыть проект…** (или `Ctrl+O`) — нативный диалог. Можно выбрать
+  обычную папку `C:\...` или проект внутри WSL
+  (`\\wsl.localhost\Ubuntu\home\<user>\project`).
+- **Открыть папку…** — та же команда на панели инструментов.
+- **WSL…** — перечисляет установленные дистрибутивы (`wsl.exe -l -q`) и
+  открывает домашний каталог выбранного (через `\\wsl.localhost\...`).
+
+Release-сборка — GUI-приложение с иконкой, отдельного консольного окна нет.
+Дочерние консольные процессы (`wsl.exe`, `gopls`, `phpactor`) запускаются
+скрыто (`CREATE_NO_WINDOW`), так что терминал при открытии WSL-проекта не
+появляется. В debug-сборке консоль остаётся для логов:
+
+```powershell
+cargo build -p corvus-ide --release
+# target\release\corvus-ide.exe
+```
+
+Готовый `.exe` не подписан: при первом запуске Windows SmartScreen может
+показать предупреждение — «Подробнее» → «Выполнить всё равно».
+
+Дерево файлов ленивое: содержимое папки читается только после её раскрытия.
+Клик по папке раскрывает/сворачивает её (корень проекта при этом не меняется),
+клик по файлу открывает его в редакторе.
+
+> Ограничение текущего шага: дерево и файловые операции для WSL-проектов пока
+> идут через UNC (медленнее, чем ext4). Это снимет workspace-агент; LSP уже
+> работает: `gopls`/`phpactor` запускаются внутри дистрибутива, а пути и
+> `file://` URI транслируются между Windows и Linux.
+
 ## AI-провайдеры
 
-Абстракция `ide_core::ai::LanguageModel` поддерживает два бэкенда через env-переменные:
+Абстракция `corvus_core::ai::LanguageModel` поддерживает два бэкенда через env-переменные:
 
 ```bash
 # OpenAI-совместимый API (OpenAI, DeepSeek, LM Studio, Ollama /v1)
@@ -71,20 +119,30 @@ export IDE_AI_MODEL=qwen2.5-coder:7b
 
 ## Что уже работает
 
-- `ide-core`: LSP-фрейминг (Content-Length), клиент на stdio с автоответом на
+- `corvus-core`: LSP-фрейминг (Content-Length), клиент на stdio с автоответом на
   server→client запросы, диагностика, completion/hover/definition; AI-провайдеры
   (OpenAI-compatible + Ollama) с тестами.
-- `ide`: окно GPUI с редактором и подсветкой Go/PHP, провайдеры редактора,
-  статус-бар, инкрементальная синхронизация документа, отрисовка диагностики.
+- `CorvusIDE`/`corvus-ide`: окно GPUI с редактором и подсветкой Go/PHP,
+  провайдеры редактора, статус-бар, инкрементальная синхронизация документа,
+  отрисовка диагностики.
+- Выбор проекта: нативный диалог, быстрый список WSL-дистрибутивов, ленивое
+  дерево файлов, открытие файла кликом (Windows и WSL-проекты).
+- LSP в WSL: `gopls`/`phpactor` запускаются внутри дистрибутива, работают
+  диагностика, completion, hover и переходы; пути и URI переводятся.
+- Тёмная тема по умолчанию, иконки папок и типов файлов, шевроны раскрытия,
+  выделение выбранного файла.
+- Иконка приложения в exe/заголовке/панели задач, старт в развёрнутом окне,
+  меню **Файл → Открыть проект…** и кнопки **Открыть папку…** / **WSL…**.
+- Папки в дереве раскрываются по клику, без перехода внутрь.
 
 ### Проверено на реальных серверах
 
 ```bash
 # 19 тестов: 18 unit + полный LSP-цикл против мок-сервера
-cargo test -p ide-core
+cargo test -p corvus-core
 
 # реальный gopls: initialize → hover → definition → completion
-cargo run -p ide-core --example lsp_smoke -- \
+cargo run -p corvus-core --example lsp_smoke -- \
   examples/sample-go examples/sample-go/main.go
 ```
 

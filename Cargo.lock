@@ -1112,6 +1112,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "corvus-core"
+version = "0.1.0"
+dependencies = [
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "url",
+]
+
+[[package]]
+name = "corvus-ide"
+version = "0.1.0"
+dependencies = [
+ "corvus-core",
+ "embed-resource",
+ "gpui-kit",
+ "lsp-types",
+ "percent-encoding",
+ "serde_json",
+ "smol",
+ "url",
+]
+
+[[package]]
 name = "cosmic-text"
 version = "0.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3412,29 +3437,6 @@ name = "icu_segmenter_data"
 version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "913a7d294ad056474749152107309fdee3ec17d2482d1ab70fdc61a81c64b9a3"
-
-[[package]]
-name = "ide"
-version = "0.1.0"
-dependencies = [
- "gpui-kit",
- "ide-core",
- "lsp-types",
- "serde_json",
- "smol",
- "url",
-]
-
-[[package]]
-name = "ide-core"
-version = "0.1.0"
-dependencies = [
- "reqwest",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "url",
-]
 
 [[package]]
 name = "idna"

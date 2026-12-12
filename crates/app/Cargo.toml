@@ -1,18 +1,22 @@
 [package]
-name = "ide"
+name = "corvus-ide"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Fast, lightweight, AI-native editor spike (PHP + Go) built on GPUI Kit."
+description = "CorvusIDE: fast, lightweight, AI-native editor for PHP and Go, built on GPUI Kit."
 
 [[bin]]
-name = "ide"
+name = "corvus-ide"
 path = "src/main.rs"
 
 [dependencies]
 gpui-kit = { version = "0.13", features = ["tree-sitter-go", "tree-sitter-php"] }
-ide-core = { path = "../core" }
+corvus-core = { path = "../core" }
 lsp-types = { version = "0.97", features = ["proposed"] }
+percent-encoding = "2"
 serde_json.workspace = true
 url.workspace = true
 smol = "2"
+
+[build-dependencies]
+embed-resource = "3"

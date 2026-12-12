@@ -1,12 +1,12 @@
 //! Smoke test the LSP client against a real language server.
 //!
 //! ```bash
-//! cargo run -p ide-core --example lsp_smoke -- examples/sample-go examples/sample-go/main.go
+//! cargo run -p corvus-core --example lsp_smoke -- examples/sample-go examples/sample-go/main.go
 //! ```
 
 use std::{env, path::PathBuf, thread, time::Duration};
 
-use ide_core::{
+use corvus_core::{
     lsp::LspClient,
     project::{self, Language},
 };
