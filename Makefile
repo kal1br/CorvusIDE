@@ -1,7 +1,7 @@
 .PHONY: test check build run run-go run-php fmt
 
 test:
-	cargo test -p corvus-core
+	cargo test
 
 check:
 	cargo check -p corvus-ide

@@ -26,11 +26,19 @@ fn main() {
                 cx,
             );
 
-            let menus = vec![
-                Menu::new("Файл").items([MenuItem::action("Открыть проект…", app::OpenProject)]),
-            ];
+            let menus = vec![Menu::new("Файл").items([
+                MenuItem::action("Открыть проект…", app::OpenProject),
+                MenuItem::action("Сохранить", app::SaveFile),
+                MenuItem::action("Закрыть вкладку", app::CloseTab),
+            ])];
             GlobalState::global_mut(cx).set_app_menus(menus.into_iter().map(Menu::owned).collect());
-            cx.bind_keys([KeyBinding::new("ctrl-o", app::OpenProject, None)]);
+            cx.bind_keys([
+                KeyBinding::new("ctrl-o", app::OpenProject, None),
+                KeyBinding::new("ctrl-s", app::SaveFile, None),
+                KeyBinding::new("ctrl-w", app::CloseTab, None),
+                KeyBinding::new("ctrl-tab", app::NextTab, None),
+                KeyBinding::new("ctrl-shift-tab", app::PrevTab, None),
+            ]);
 
             cx.activate(true);
 

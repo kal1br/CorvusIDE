@@ -7,7 +7,7 @@
 use std::{env, path::PathBuf, thread, time::Duration};
 
 use corvus_core::{
-    lsp::LspClient,
+    lsp::{LspClient, TextChange},
     project::{self, Language},
 };
 
@@ -38,6 +38,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "initialize ok (capabilities present: {})",
         capabilities.get("capabilities").is_some()
     );
+    println!("sync kind: {:?}", client.sync_kind());
 
     let text = std::fs::read_to_string(&file)?;
     let uri = url::Url::from_file_path(&file)
@@ -85,6 +86,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "list"
         }
     );
+
+    // Exercise ranged synchronization when the server supports it.
+    if client.supports_incremental_sync() {
+        let lines: Vec<&str> = text.split('\n').collect();
+        let end_line = (lines.len() - 1) as u32;
+        let end_character = lines.last().map(|l| l.encode_utf16().count()).unwrap_or(0) as u32;
+        client.did_change_incremental(
+            &uri,
+            2,
+            &[TextChange {
+                start_line: end_line,
+                start_character: end_character,
+                end_line,
+                end_character,
+                text: "\n// smoke\n".to_string(),
+            }],
+        )?;
+        thread::sleep(Duration::from_millis(200));
+        let after = client.hover(&uri, 5, 11)?;
+        println!(
+            "incremental didChange: ok, alive={}, hover-after={}",
+            client.is_alive(),
+            truncate(&after.to_string())
+        );
+    }
 
     println!("OK");
     Ok(())

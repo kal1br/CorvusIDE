@@ -16,7 +16,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicI64, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering},
         mpsc::{self, Sender},
     },
     time::Duration,
@@ -32,6 +32,37 @@ use super::framing::{encode_message, read_message};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How the server wants document changes delivered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncKind {
+    None,
+    Full,
+    Incremental,
+}
+
+impl SyncKind {
+    fn from_u8(value: u8) -> Self {
+        match value {
+            0 => Self::None,
+            2 => Self::Incremental,
+            _ => Self::Full,
+        }
+    }
+}
+
+/// One incremental `textDocument/didChange` entry.
+///
+/// Positions use the same convention as the rest of the client: zero-based
+/// line and character offsets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextChange {
+    pub start_line: u32,
+    pub start_character: u32,
+    pub end_line: u32,
+    pub end_character: u32,
+    pub text: String,
+}
+
 /// Handle to a running language server process.
 #[derive(Clone)]
 pub struct LspClient {
@@ -44,6 +75,8 @@ struct Inner {
     pending: Arc<Mutex<HashMap<i64, Sender<Value>>>>,
     diagnostics: Arc<Mutex<HashMap<String, Vec<Value>>>>,
     next_id: AtomicI64,
+    alive: Arc<AtomicBool>,
+    sync_kind: AtomicU8,
 }
 
 impl LspClient {
@@ -111,10 +144,18 @@ impl LspClient {
         let reader_pending = pending.clone();
         let reader_diagnostics = diagnostics.clone();
         let reader_outbound = out_tx.clone();
+        let alive = Arc::new(AtomicBool::new(true));
+        let reader_alive = alive.clone();
         std::thread::Builder::new()
             .name("lsp-reader".into())
             .spawn(move || {
-                reader_loop(stdout, reader_pending, reader_diagnostics, reader_outbound);
+                reader_loop(
+                    stdout,
+                    reader_pending,
+                    reader_diagnostics,
+                    reader_outbound,
+                    reader_alive,
+                );
             })?;
 
         // Forward server logs to stderr so they show up in the terminal.
@@ -136,8 +177,25 @@ impl LspClient {
                 pending,
                 diagnostics,
                 next_id: AtomicI64::new(1),
+                alive,
+                sync_kind: AtomicU8::new(SyncKind::Full as u8),
             }),
         })
+    }
+
+    /// `false` once the server's stdout has closed (the process exited or
+    /// crashed). A client that is not alive must be replaced.
+    pub fn is_alive(&self) -> bool {
+        self.inner.alive.load(Ordering::SeqCst)
+    }
+
+    /// Document sync mode advertised by the server during `initialize`.
+    pub fn sync_kind(&self) -> SyncKind {
+        SyncKind::from_u8(self.inner.sync_kind.load(Ordering::SeqCst))
+    }
+
+    pub fn supports_incremental_sync(&self) -> bool {
+        self.sync_kind() == SyncKind::Incremental
     }
 
     /// Run the `initialize` / `initialized` handshake and return the server
@@ -175,6 +233,9 @@ impl LspClient {
         });
 
         let result = self.request_value("initialize", params)?;
+        self.inner
+            .sync_kind
+            .store(sync_kind_from_capabilities(&result) as u8, Ordering::SeqCst);
         self.notify("initialized", json!({}))?;
         Ok(result)
     }
@@ -203,9 +264,32 @@ impl LspClient {
         )
     }
 
+    /// Send one or more ranged changes instead of the whole document.
+    pub fn did_change_incremental(
+        &self,
+        uri: &str,
+        version: i64,
+        changes: &[TextChange],
+    ) -> Result<()> {
+        self.notify(
+            "textDocument/didChange",
+            json!({
+                "textDocument": { "uri": uri, "version": version },
+                "contentChanges": content_changes(changes)
+            }),
+        )
+    }
+
     pub fn did_save(&self, uri: &str) -> Result<()> {
         self.notify(
             "textDocument/didSave",
+            json!({ "textDocument": { "uri": uri } }),
+        )
+    }
+
+    pub fn did_close(&self, uri: &str) -> Result<()> {
+        self.notify(
+            "textDocument/didClose",
             json!({ "textDocument": { "uri": uri } }),
         )
     }
@@ -302,31 +386,70 @@ impl LspClient {
     }
 }
 
+/// `textDocumentSync` may be a bare number or an options object.
+fn sync_kind_from_capabilities(capabilities: &Value) -> SyncKind {
+    let Some(sync) = capabilities
+        .get("capabilities")
+        .and_then(|capabilities| capabilities.get("textDocumentSync"))
+    else {
+        return SyncKind::Full;
+    };
+    let change = sync
+        .as_u64()
+        .or_else(|| sync.get("change").and_then(Value::as_u64));
+    match change {
+        Some(0) => SyncKind::None,
+        Some(2) => SyncKind::Incremental,
+        _ => SyncKind::Full,
+    }
+}
+
+fn content_changes(changes: &[TextChange]) -> Vec<Value> {
+    changes
+        .iter()
+        .map(|change| {
+            json!({
+                "range": {
+                    "start": {
+                        "line": change.start_line,
+                        "character": change.start_character
+                    },
+                    "end": {
+                        "line": change.end_line,
+                        "character": change.end_character
+                    }
+                },
+                "text": change.text
+            })
+        })
+        .collect()
+}
+
 fn reader_loop(
     stdout: impl std::io::Read,
     pending: Arc<Mutex<HashMap<i64, Sender<Value>>>>,
     diagnostics: Arc<Mutex<HashMap<String, Vec<Value>>>>,
     outbound: Sender<Vec<u8>>,
+    alive: Arc<AtomicBool>,
 ) {
     let mut reader = BufReader::new(stdout);
 
-    loop {
-        let Ok(Some(bytes)) = read_message(&mut reader) else {
-            break;
-        };
+    while let Ok(Some(bytes)) = read_message(&mut reader) {
         let Ok(message) = serde_json::from_slice::<Value>(&bytes) else {
             continue;
         };
 
         // Responses have an id and no method.
-        if let Some(id) = message.get("id").and_then(Value::as_i64) {
-            if message.get("method").is_none() {
-                if let Some(tx) = pending.lock().expect("pending mutex poisoned").remove(&id) {
-                    let _ = tx.send(message);
-                }
-                continue;
+        if let Some(id) = message.get("id").and_then(Value::as_i64)
+            && message.get("method").is_none()
+        {
+            if let Some(tx) = pending.lock().expect("pending mutex poisoned").remove(&id) {
+                let _ = tx.send(message);
             }
+            continue;
+        }
 
+        if let Some(id) = message.get("id").and_then(Value::as_i64) {
             // Server-initiated request: answer generically.
             let result = answer_server_request(&message);
             let reply = json!({ "jsonrpc": "2.0", "id": id, "result": result });
@@ -338,23 +461,22 @@ fn reader_loop(
 
         // Notifications.
         if message.get("method").and_then(Value::as_str) == Some("textDocument/publishDiagnostics")
+            && let Some(params) = message.get("params")
+            && let Some(uri) = params.get("uri").and_then(Value::as_str)
         {
-            if let Some(params) = message.get("params") {
-                if let Some(uri) = params.get("uri").and_then(Value::as_str) {
-                    let list = params
-                        .get("diagnostics")
-                        .and_then(Value::as_array)
-                        .cloned()
-                        .unwrap_or_default();
-                    diagnostics
-                        .lock()
-                        .expect("diagnostics mutex poisoned")
-                        .insert(uri.to_string(), list);
-                }
-            }
+            let list = params
+                .get("diagnostics")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            diagnostics
+                .lock()
+                .expect("diagnostics mutex poisoned")
+                .insert(uri.to_string(), list);
         }
     }
 
+    alive.store(false, Ordering::SeqCst);
     // Wake up any blocked requesters.
     pending.lock().expect("pending mutex poisoned").clear();
 }
@@ -398,5 +520,47 @@ impl Drop for Inner {
             let _ = child.kill();
             let _ = child.wait();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_incremental_changes_as_lsp_ranges() {
+        let changes = content_changes(&[TextChange {
+            start_line: 3,
+            start_character: 4,
+            end_line: 3,
+            end_character: 7,
+            text: "new".to_string(),
+        }]);
+
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0]["range"]["start"]["line"], 3);
+        assert_eq!(changes[0]["range"]["start"]["character"], 4);
+        assert_eq!(changes[0]["range"]["end"]["character"], 7);
+        assert_eq!(changes[0]["text"], "new");
+    }
+
+    #[test]
+    fn reads_sync_kind_from_capabilities() {
+        assert_eq!(
+            sync_kind_from_capabilities(&json!({
+                "capabilities": { "textDocumentSync": 2 }
+            })),
+            SyncKind::Incremental
+        );
+        assert_eq!(
+            sync_kind_from_capabilities(&json!({
+                "capabilities": { "textDocumentSync": { "change": 1 } }
+            })),
+            SyncKind::Full
+        );
+        assert_eq!(
+            sync_kind_from_capabilities(&json!({ "capabilities": {} })),
+            SyncKind::Full
+        );
     }
 }

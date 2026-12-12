@@ -8,5 +8,5 @@
 mod client;
 mod framing;
 
-pub use client::LspClient;
+pub use client::{LspClient, SyncKind, TextChange};
 pub use framing::{encode_message, read_message};

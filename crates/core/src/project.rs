@@ -7,7 +7,7 @@ use std::{
 
 /// Languages the spike targets. Adding one means: a tree-sitter grammar in the
 /// UI crate, a [`ServerSpec`] here, and a `languageId` mapping.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Language {
     Go,
     Php,
@@ -71,7 +71,7 @@ impl ServerSpec {
 pub fn find_in_path(name: &str) -> Option<PathBuf> {
     let candidate = Path::new(name);
     if candidate.components().count() > 1 {
-        return is_executable(candidate).then(|| candidate.to_path_buf());
+        return is_executable(candidate).then_some(candidate.to_path_buf());
     }
 
     let path = env::var_os("PATH")?;
@@ -124,15 +124,12 @@ pub fn server_for(language: Language) -> Option<ServerSpec> {
 
     match language {
         Language::Go => find_tool("gopls").map(|path| ServerSpec::new(path_of(path), &[], "go")),
-        Language::Php => {
-            if let Some(path) = find_tool("phpactor") {
-                Some(ServerSpec::new(path_of(path), &["language-server"], "php"))
-            } else if let Some(path) = find_tool("intelephense") {
-                Some(ServerSpec::new(path_of(path), &["--stdio"], "php"))
-            } else {
-                None
-            }
-        }
+        Language::Php => find_tool("phpactor")
+            .map(|path| ServerSpec::new(path_of(path), &["language-server"], "php"))
+            .or_else(|| {
+                find_tool("intelephense")
+                    .map(|path| ServerSpec::new(path_of(path), &["--stdio"], "php"))
+            }),
         Language::Other => None,
     }
 }

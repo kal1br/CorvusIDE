@@ -33,8 +33,14 @@ pub struct LspProviders {
 }
 
 impl LspProviders {
+    /// LSP positions are UTF-16 code units by default, not characters.
     fn position(rope: &Rope, offset: usize) -> Position {
-        rope.offset_to_position(offset)
+        let point = rope.offset_to_point(offset);
+        let line = rope.slice_line(point.row);
+        Position::new(
+            point.row as u32,
+            line.byte_to_utf16_idx(point.column) as u32,
+        )
     }
 }
 

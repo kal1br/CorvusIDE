@@ -62,10 +62,9 @@ pub fn file_id(path: &Path) -> String {
 pub fn parse_entry_id(id: &str) -> Option<(bool, PathBuf)> {
     if let Some(path) = id.strip_prefix("d\t") {
         Some((true, PathBuf::from(path)))
-    } else if let Some(path) = id.strip_prefix("f\t") {
-        Some((false, PathBuf::from(path)))
     } else {
-        None
+        id.strip_prefix("f\t")
+            .map(|path| (false, PathBuf::from(path)))
     }
 }
 
@@ -329,9 +328,26 @@ impl WslPathMap {
             .decode_utf8_lossy()
             .into_owned();
         let mut url = url::Url::parse("file:///").ok()?;
-        url.set_host(Some("wsl.localhost")).ok()?;
+        url.set_host(Some(&self.share)).ok()?;
         url.set_path(&format!("/{}{}", self.distro, path));
         Some(url.to_string())
+    }
+
+    /// Inverse of [`Self::windows_uri`]: UNC URI → Windows path.
+    pub fn path_from_uri(&self, uri: &str) -> Option<PathBuf> {
+        let parsed = url::Url::parse(uri).ok()?;
+        if parsed.scheme() != "file" {
+            return None;
+        }
+        if !parsed.host_str()?.eq_ignore_ascii_case(&self.share) {
+            return None;
+        }
+        let path = percent_encoding::percent_decode_str(parsed.path())
+            .decode_utf8_lossy()
+            .into_owned();
+        let prefix = format!("/{}", self.distro);
+        let unix = path.strip_prefix(&prefix)?;
+        Some(self.windows_path(unix))
     }
 }
 
@@ -570,6 +586,12 @@ mod tests {
             map.windows_path("/home/vova/main.go"),
             PathBuf::from(r"\\wsl.localhost\Ubuntu\home\vova\main.go")
         );
+        assert_eq!(
+            map.path_from_uri("file://wsl.localhost/Ubuntu/home/vova/My%20Project/main.go"),
+            Some(PathBuf::from(
+                r"\\wsl.localhost\Ubuntu\home\vova\My Project\main.go"
+            ))
+        );
     }
 
     #[test]
@@ -598,6 +620,14 @@ mod tests {
             map.unix_path(Path::new(r"\\wsl$\Debian\home\vova"))
                 .as_deref(),
             Some("/home/vova")
+        );
+        assert_eq!(
+            map.windows_uri("file:///home/vova/main.go").as_deref(),
+            Some("file://wsl$/Debian/home/vova/main.go")
+        );
+        assert_eq!(
+            map.path_from_uri("file://wsl$/Debian/home/vova/main.go"),
+            Some(PathBuf::from(r"\\wsl$\Debian\home\vova\main.go"))
         );
     }
 
