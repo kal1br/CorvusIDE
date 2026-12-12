@@ -8,9 +8,11 @@ extern crate gpui_kit as gpui;
 mod app;
 mod languages;
 mod providers;
+mod terminal;
 mod workspace;
 
 use gpui_kit::assets::AllAssets;
+use gpui_kit::component::TitleBar;
 use gpui_kit::component::global_state::GlobalState;
 use gpui_kit::*;
 
@@ -26,11 +28,14 @@ fn main() {
                 cx,
             );
 
-            let menus = vec![Menu::new("Файл").items([
-                MenuItem::action("Открыть проект…", app::OpenProject),
-                MenuItem::action("Сохранить", app::SaveFile),
-                MenuItem::action("Закрыть вкладку", app::CloseTab),
-            ])];
+            let menus = vec![
+                Menu::new("Файл").items([
+                    MenuItem::action("Открыть проект…", app::OpenProject),
+                    MenuItem::action("Сохранить", app::SaveFile),
+                    MenuItem::action("Закрыть вкладку", app::CloseTab),
+                ]),
+                Menu::new("Вид").items([MenuItem::action("Терминал", app::ToggleTerminal)]),
+            ];
             GlobalState::global_mut(cx).set_app_menus(menus.into_iter().map(Menu::owned).collect());
             cx.bind_keys([
                 KeyBinding::new("ctrl-o", app::OpenProject, None),
@@ -38,18 +43,21 @@ fn main() {
                 KeyBinding::new("ctrl-w", app::CloseTab, None),
                 KeyBinding::new("ctrl-tab", app::NextTab, None),
                 KeyBinding::new("ctrl-shift-tab", app::PrevTab, None),
+                KeyBinding::new("ctrl-`", app::ToggleTerminal, None),
+                // Russian layout: the same physical key types `ё`.
+                KeyBinding::new("ctrl-ё", app::ToggleTerminal, None),
             ]);
 
             cx.activate(true);
 
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Maximized(Bounds::maximized(None, cx))),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("CorvusIDE".into()),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            };
+            // A custom title bar painted by the app (menu, project title and
+            // window controls), like VS Code or PHPStorm, instead of the
+            // native OS title bar.
+            let mut options = TitleBar::window_options();
+            options.window_bounds = Some(WindowBounds::Maximized(Bounds::maximized(None, cx)));
+            if let Some(titlebar) = options.titlebar.as_mut() {
+                titlebar.title = Some("CorvusIDE".into());
+            }
             gpui_kit::open_window(options, cx, |window, cx| {
                 cx.new(|cx| app::IdeApp::new(window, cx))
             })

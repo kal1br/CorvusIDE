@@ -21,9 +21,10 @@ use corvus_core::{
     project::{self, Language},
 };
 use gpui_kit::assets::IconName;
+use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
-    ActiveTheme, Icon, Sizable,
-    button::Button,
+    ActiveTheme, Icon, Sizable, TitleBar,
+    button::{Button, ButtonVariants},
     h_flex,
     highlighter::{Diagnostic, DiagnosticSeverity},
     input::{
@@ -40,9 +41,20 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::languages::highlighter_for;
+use crate::terminal::{HEADER_HEIGHT, PANEL_HEIGHT, TerminalLaunch, TerminalState};
 use crate::workspace::{self, WslDistro};
 
-actions!(ide, [OpenProject, SaveFile, CloseTab, NextTab, PrevTab]);
+actions!(
+    ide,
+    [
+        OpenProject,
+        SaveFile,
+        CloseTab,
+        NextTab,
+        PrevTab,
+        ToggleTerminal
+    ]
+);
 
 /// One open file. The editor entity owns the document text and undo history;
 /// the rest is the per-file session state needed by the language server.
@@ -118,6 +130,8 @@ pub struct IdeApp {
     status: String,
     wsl: Option<Vec<WslDistro>>,
     wsl_loading: bool,
+    terminal: Option<Entity<TerminalState>>,
+    terminal_visible: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -173,6 +187,8 @@ impl IdeApp {
             status: "Проект не открыт".to_string(),
             wsl: None,
             wsl_loading: false,
+            terminal: None,
+            terminal_visible: false,
             _subscriptions: vec![tree_subscription],
         };
 
@@ -261,6 +277,8 @@ impl IdeApp {
         self.close_all_buffers(cx);
         self.clients.clear();
         self.client_restarts.clear();
+        // A running shell keeps the old project's working directory.
+        self.terminal = None;
         // Background starts from the previous project must not install their
         // servers into this one.
         self.project_generation += 1;
@@ -291,6 +309,71 @@ impl IdeApp {
             self.refresh_status();
             cx.notify();
         }
+
+        // Reopen the terminal in the new project if it was visible.
+        if self.terminal_visible {
+            self.ensure_terminal(cx);
+        }
+    }
+
+    /// The terminal entity for this project, started on first use.
+    fn ensure_terminal(&mut self, cx: &mut Context<Self>) -> Option<Entity<TerminalState>> {
+        if self.terminal.is_none() {
+            let root = self.root.clone()?;
+            let launch = TerminalLaunch::for_project(&root, self.path_map.as_ref());
+            self.terminal = Some(cx.new(|cx| TerminalState::new(launch, cx)));
+        }
+        self.terminal.clone()
+    }
+
+    fn toggle_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.root.is_none() {
+            self.status = "Сначала откройте проект".to_string();
+            cx.notify();
+            return;
+        }
+
+        self.terminal_visible = !self.terminal_visible;
+        if self.terminal_visible {
+            if let Some(terminal) = self.ensure_terminal(cx) {
+                terminal.update(cx, |terminal, cx| terminal.focus(window, cx));
+            }
+        } else if let Some(editor) = self.active_editor() {
+            focus_editor(&editor, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn close_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.terminal_visible {
+            self.toggle_terminal(window, cx);
+        }
+    }
+
+    fn clear_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(terminal) = &self.terminal {
+            terminal.update(cx, |terminal, cx| {
+                terminal.clear(cx);
+                terminal.focus(window, cx);
+            });
+        }
+    }
+
+    fn restart_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(terminal) = self.ensure_terminal(cx) {
+            terminal.update(cx, |terminal, cx| {
+                terminal.restart(cx);
+                terminal.focus(window, cx);
+            });
+        }
+    }
+
+    fn active_editor(&self) -> Option<Entity<EditorState>> {
+        let id = self.active?;
+        self.buffers
+            .iter()
+            .find(|buffer| buffer.id == id)
+            .map(|buffer| buffer.editor.clone())
     }
 
     fn rebuild_tree(&mut self, cx: &mut Context<Self>) {
@@ -324,7 +407,7 @@ impl IdeApp {
         };
         let uri = self.uri_for(&file);
         let read_only = read_error.is_some();
-        let client = if language == Language::Other || uri.is_empty() {
+        let client = if uri.is_empty() || !language.has_language_server() {
             None
         } else {
             self.ensure_client(language, cx)
@@ -945,7 +1028,7 @@ impl IdeApp {
             Some(ClientSlot::Starting { label, .. }) => label.clone(),
             Some(ClientSlot::Ready { label, .. }) => label.clone(),
             Some(ClientSlot::Failed(label)) => label.clone(),
-            None if language == Language::Other => "—".to_string(),
+            None if !language.has_language_server() => "—".to_string(),
             None => "сервер не запущен".to_string(),
         }
     }
@@ -980,7 +1063,88 @@ impl IdeApp {
         self.status = status;
     }
 
-    fn tab_strip(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let project = self
+            .root
+            .as_ref()
+            .map(|root| {
+                root.file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| root.display().to_string())
+            })
+            .unwrap_or_else(|| "Проект не открыт".to_string());
+        let file = self
+            .active
+            .and_then(|id| self.buffers.iter().find(|buffer| buffer.id == id))
+            .and_then(|buffer| buffer.path.file_name())
+            .map(|name| name.to_string_lossy().into_owned());
+        let title = match file {
+            Some(file) => format!("{file} — {project}"),
+            None => project,
+        };
+
+        TitleBar::new().child(
+            h_flex()
+                .w_full()
+                .h_full()
+                .items_center()
+                .gap_2()
+                .pl(px(2.))
+                .child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Icon::new(IconName::Bird)
+                                .with_size(px(16.))
+                                .text_color(cx.theme().blue),
+                        )
+                        .child(Label::new("CorvusIDE").text_sm().font_semibold()),
+                )
+                .child(
+                    div()
+                        .w(px(1.))
+                        .h(px(14.))
+                        .flex_shrink_0()
+                        .bg(cx.theme().title_bar_border),
+                )
+                .child(
+                    div()
+                        .h(px(26.))
+                        .w(px(180.))
+                        .flex_shrink_0()
+                        .child(self.menu_bar.clone()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .justify_center()
+                        .px_4()
+                        .child(
+                            Label::new(title)
+                                .text_xs()
+                                .truncate()
+                                .text_color(cx.theme().muted_foreground),
+                        ),
+                )
+                .child(
+                    Button::new("title-save")
+                        .icon(IconName::Save)
+                        .ghost()
+                        .small()
+                        .tooltip("Сохранить (Ctrl+S)")
+                        .on_click(cx.listener(|this, _, _window, cx| this.save_active(cx))),
+                ),
+        )
+    }
+
+    /// File tabs live inside the editor pane, directly above the code, like in
+    /// VS Code and PHPStorm. The active tab shares the editor background and
+    /// carries a thin accent line along its top edge.
+    fn editor_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let this = cx.weak_entity();
         let active = self.active;
         let tabs =
@@ -996,9 +1160,9 @@ impl IdeApp {
                         .unwrap_or_else(|| buffer.path.display().to_string());
                     let (icon_name, icon_color) = file_icon(&buffer.path, cx);
                     let text_color = if is_active {
-                        cx.theme().foreground
+                        cx.theme().tab_active_foreground
                     } else {
-                        cx.theme().muted_foreground
+                        cx.theme().tab_foreground
                     };
 
                     let this_click = this.clone();
@@ -1006,13 +1170,14 @@ impl IdeApp {
 
                     let mut tab = div()
                         .id(("buffer-tab", id))
+                        .relative()
                         .h_full()
-                        .min_w(px(110.))
-                        .max_w(px(240.))
-                        .px_2()
+                        .min_w(px(120.))
+                        .max_w(px(220.))
+                        .px_3()
                         .flex()
                         .items_center()
-                        .gap_1()
+                        .gap_1p5()
                         .cursor_pointer()
                         .border_r_1()
                         .border_color(cx.theme().border)
@@ -1046,6 +1211,7 @@ impl IdeApp {
                                 .p(px(2.))
                                 .rounded_sm()
                                 .cursor_pointer()
+                                .hover(|style| style.bg(cx.theme().secondary_hover))
                                 .on_click(move |_, window, cx| {
                                     cx.stop_propagation();
                                     this_close
@@ -1060,36 +1226,137 @@ impl IdeApp {
                         );
 
                     if is_active {
-                        tab = tab
-                            .bg(cx.theme().background)
-                            .border_b_2()
-                            .border_color(cx.theme().blue);
+                        tab = tab.bg(cx.theme().tab_active).child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .w_full()
+                                .h(px(2.))
+                                .bg(cx.theme().blue),
+                        );
+                    } else {
+                        tab = tab.hover(|style| style.bg(cx.theme().tab));
                     }
 
                     tab
                 })
                 .collect::<Vec<_>>();
 
-        let mut bar = h_flex()
+        h_flex()
             .id("tab-bar")
-            .h(px(38.))
+            .h(px(36.))
             .w_full()
-            .px_1()
-            .overflow_hidden()
-            .bg(cx.theme().sidebar)
+            .bg(cx.theme().tab_bar)
             .border_b_1()
             .border_color(cx.theme().border)
-            .children(tabs);
-        if self.buffers.is_empty() {
-            bar = bar.child(
-                div().px_2().child(
-                    Label::new("Нет открытых файлов")
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground),
-                ),
+            .child(
+                h_flex()
+                    .id("editor-tabs-scroll")
+                    .flex_1()
+                    .min_w(px(0.))
+                    .h_full()
+                    .overflow_x_scroll()
+                    .children(tabs)
+                    .when(self.buffers.is_empty(), |this| {
+                        this.child(
+                            div().h_full().px_3().flex().items_center().child(
+                                Label::new("Нет открытых файлов")
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground),
+                            ),
+                        )
+                    }),
+            )
+    }
+
+    fn terminal_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let label = self
+            .terminal
+            .as_ref()
+            .map(|terminal| terminal.read(cx).shell_label().to_string())
+            .unwrap_or_else(|| "оболочка".to_string());
+
+        let header = h_flex()
+            .h(px(HEADER_HEIGHT))
+            .flex_shrink_0()
+            .px_3()
+            .items_center()
+            .gap_1()
+            .bg(cx.theme().tab_bar)
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(
+                Icon::new(IconName::Terminal)
+                    .with_size(px(14.))
+                    .text_color(cx.theme().green),
+            )
+            .child(
+                Label::new("ТЕРМИНАЛ")
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(cx.theme().muted_foreground),
+            )
+            .child(
+                Label::new(label)
+                    .text_xs()
+                    .truncate()
+                    .text_color(cx.theme().muted_foreground),
+            )
+            .child(div().flex_1())
+            .child(
+                Button::new("terminal-clear")
+                    .icon(IconName::Eraser)
+                    .ghost()
+                    .small()
+                    .tooltip("Очистить экран")
+                    .on_click(cx.listener(|this, _, window, cx| this.clear_terminal(window, cx))),
+            )
+            .child(
+                Button::new("terminal-restart")
+                    .icon(IconName::RotateCcw)
+                    .ghost()
+                    .small()
+                    .tooltip("Перезапустить оболочку")
+                    .on_click(cx.listener(|this, _, window, cx| this.restart_terminal(window, cx))),
+            )
+            .child(
+                Button::new("terminal-close")
+                    .icon(IconName::Close)
+                    .ghost()
+                    .small()
+                    .tooltip("Закрыть терминал (Ctrl+`)")
+                    .on_click(cx.listener(|this, _, window, cx| this.close_terminal(window, cx))),
             );
-        }
-        bar
+
+        let body: AnyElement = match &self.terminal {
+            Some(terminal) => div()
+                .flex_1()
+                .min_h(px(0.))
+                .child(terminal.clone())
+                .into_any_element(),
+            None => v_flex()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .child(
+                    Label::new("Терминал запускается…")
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground),
+                )
+                .into_any_element(),
+        };
+
+        v_flex()
+            .id("terminal-panel")
+            .h(px(PANEL_HEIGHT))
+            .w_full()
+            .flex_shrink_0()
+            .bg(cx.theme().background)
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .child(header)
+            .child(body)
     }
 
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1168,20 +1435,52 @@ impl IdeApp {
                 })
         });
 
-        v_flex()
+        let mut sidebar = v_flex()
             .w(px(280.))
             .h_full()
             .bg(cx.theme().sidebar)
             .border_r_1()
             .border_color(cx.theme().border)
             .child(
-                div().px_3().py_2().child(
-                    Label::new("ПРОЕКТ")
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground),
-                ),
-            )
-            .child(div().flex_1().min_h(px(0.)).child(tree_view))
+                h_flex()
+                    .h(px(38.))
+                    .px_3()
+                    .items_center()
+                    .gap_1()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        Label::new("ПРОЕКТ")
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(cx.theme().muted_foreground),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("sidebar-open-folder")
+                            .icon(IconName::FolderOpen)
+                            .ghost()
+                            .small()
+                            .tooltip("Открыть папку…")
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.pick_folder(window, cx)),
+                            ),
+                    ),
+            );
+
+        let wsl_buttons = self.wsl_buttons(cx);
+        if !wsl_buttons.is_empty() {
+            sidebar = sidebar.child(
+                h_flex()
+                    .px_2()
+                    .py_2()
+                    .gap_1()
+                    .flex_wrap()
+                    .children(wsl_buttons),
+            );
+        }
+
+        sidebar.child(div().flex_1().min_h(px(0.)).child(tree_view))
     }
 
     fn wsl_buttons(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -1227,50 +1526,9 @@ impl Render for IdeApp {
         self.reap_dead_clients(cx);
         self.sync_diagnostics(cx);
 
-        let toolbar = h_flex()
-            .h(px(44.))
-            .px_3()
-            .gap_2()
-            .items_center()
-            .bg(cx.theme().background)
-            .border_b_1()
-            .border_color(cx.theme().border)
-            .child(
-                Icon::new(IconName::FolderRoot)
-                    .with_size(px(16.))
-                    .text_color(cx.theme().yellow),
-            )
-            .child(
-                div().flex_1().min_w(px(0.)).child(
-                    Label::new(
-                        self.root
-                            .as_ref()
-                            .map(|root| root.display().to_string())
-                            .unwrap_or_else(|| "Проект не открыт".to_string()),
-                    )
-                    .text_sm()
-                    .truncate(),
-                ),
-            )
-            .child(
-                Button::new("save-file")
-                    .label("Сохранить")
-                    .on_click(cx.listener(|this, _, _window, cx| this.save_active(cx))),
-            )
-            .child(
-                Button::new("open-folder")
-                    .label("Открыть папку…")
-                    .on_click(cx.listener(|this, _, window, cx| this.pick_folder(window, cx))),
-            )
-            .children(self.wsl_buttons(cx));
-
-        // Tabs are a top-level row under the toolbar, like a browser: they are
-        // visible even when the editor pane is empty and span the whole window.
-        let tab_bar: Option<AnyElement> = if self.root.is_some() {
-            Some(self.tab_strip(cx).into_any_element())
-        } else {
-            None
-        };
+        let terminal: Option<AnyElement> = self
+            .terminal_visible
+            .then(|| self.terminal_panel(cx).into_any_element());
 
         let content: AnyElement = if self.root.is_some() {
             let active_editor = self
@@ -1279,18 +1537,15 @@ impl Render for IdeApp {
                 .map(|buffer| buffer.editor.clone());
 
             let pane: AnyElement = if let Some(editor) = active_editor {
-                v_flex()
+                div()
                     .flex_1()
-                    .min_w(px(0.))
-                    .h_full()
+                    .min_h(px(0.))
                     .child(
-                        div().flex_1().min_h(px(0.)).child(
-                            Editor::new(&editor)
-                                .h(relative(1.))
-                                .font_family(cx.theme().mono_font_family.clone())
-                                .text_size(cx.theme().mono_font_size)
-                                .into_any_element(),
-                        ),
+                        Editor::new(&editor)
+                            .h(relative(1.))
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_size(cx.theme().mono_font_size)
+                            .into_any_element(),
                     )
                     .into_any_element()
             } else {
@@ -1306,7 +1561,14 @@ impl Render for IdeApp {
                 .flex_1()
                 .min_h(px(0.))
                 .child(self.sidebar(cx))
-                .child(pane)
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .h_full()
+                        .child(self.editor_tabs(cx))
+                        .child(pane),
+                )
                 .into_any_element()
         } else {
             v_flex()
@@ -1343,18 +1605,12 @@ impl Render for IdeApp {
             .on_action(cx.listener(|this, _: &PrevTab, window, cx| {
                 this.cycle_tab(-1, window, cx);
             }))
-            .child(
-                div()
-                    .h(px(28.))
-                    .w_full()
-                    .bg(cx.theme().title_bar)
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .child(self.menu_bar.clone()),
-            )
-            .child(toolbar)
-            .children(tab_bar)
+            .on_action(cx.listener(|this, _: &ToggleTerminal, window, cx| {
+                this.toggle_terminal(window, cx);
+            }))
+            .child(self.title_bar(cx))
             .child(content)
+            .children(terminal)
             .child(StatusBar::new().left(Label::new(self.status.clone())))
     }
 }
@@ -1538,6 +1794,14 @@ fn position_at(text: &str, byte: usize) -> (u32, u32) {
 }
 
 fn file_icon(path: &Path, cx: &App) -> (IconName, Hsla) {
+    if path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(project::is_dotenv_name)
+    {
+        return (IconName::FileCog, cx.theme().green);
+    }
+
     let extension = path
         .extension()
         .and_then(|extension| extension.to_str())
@@ -1548,7 +1812,10 @@ fn file_icon(path: &Path, cx: &App) -> (IconName, Hsla) {
         "go" => (IconName::Code, cx.theme().cyan),
         "php" | "phtml" => (IconName::FileCode, cx.theme().magenta),
         "rs" => (IconName::FileCode, cx.theme().yellow),
-        "md" | "markdown" | "txt" | "rst" => (IconName::FileText, cx.theme().muted_foreground),
+        "html" | "htm" | "xhtml" => (IconName::FileCode, cx.theme().red),
+        "js" | "mjs" | "cjs" | "jsx" => (IconName::FileCode, cx.theme().yellow),
+        "md" | "markdown" | "mdx" => (IconName::FileText, cx.theme().blue),
+        "txt" | "rst" => (IconName::FileText, cx.theme().muted_foreground),
         "json" | "jsonc" => (IconName::FileBraces, cx.theme().yellow),
         "toml" | "yaml" | "yml" | "ini" | "conf" => (IconName::FileCog, cx.theme().blue),
         "sh" | "bash" | "zsh" | "fish" => (IconName::FileTerminal, cx.theme().green),
@@ -1594,7 +1861,14 @@ fn find_source_file(root: &Path, max_depth: usize) -> Option<PathBuf> {
 
             if path.is_dir() {
                 walk(&path, depth + 1, max_depth, found);
-            } else if matches!(Language::from_path(&path), Language::Go | Language::Php) {
+            } else if matches!(
+                Language::from_path(&path),
+                Language::Go
+                    | Language::Php
+                    | Language::Html
+                    | Language::JavaScript
+                    | Language::Markdown
+            ) {
                 *found = Some(path);
                 return;
             }

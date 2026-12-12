@@ -15,6 +15,8 @@ fn main() {
         "resources/windows/app.rc",
         embed_resource::ParamsIncludeDirs(["resources/windows"]),
     )
-    .manifest_optional()
+    // The icon is part of the app's identity; fail loudly instead of silently
+    // shipping an exe without it when the resource compiler is missing.
+    .manifest_required()
     .expect("failed to embed the Windows icon resource");
 }

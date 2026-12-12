@@ -11,7 +11,18 @@ use std::{
 pub enum Language {
     Go,
     Php,
+    Html,
+    JavaScript,
+    Markdown,
+    DotEnv,
     Other,
+}
+
+/// `.env`, `.env.local`, `.env.production`, ... files use shell-style
+/// `KEY=value` assignments but have no meaningful extension.
+pub fn is_dotenv_name(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name == ".env" || name.starts_with(".env.")
 }
 
 impl Language {
@@ -19,11 +30,20 @@ impl Language {
         match ext.to_ascii_lowercase().as_str() {
             "go" => Self::Go,
             "php" | "phtml" | "php3" | "php4" | "php5" => Self::Php,
+            "html" | "htm" | "xhtml" => Self::Html,
+            "js" | "mjs" | "cjs" | "jsx" => Self::JavaScript,
+            "md" | "markdown" | "mdx" => Self::Markdown,
+            "env" => Self::DotEnv,
             _ => Self::Other,
         }
     }
 
     pub fn from_path(path: &Path) -> Self {
+        if let Some(name) = path.file_name().and_then(|name| name.to_str())
+            && is_dotenv_name(name)
+        {
+            return Self::DotEnv;
+        }
         path.extension()
             .and_then(|ext| ext.to_str())
             .map(Self::from_extension)
@@ -35,6 +55,10 @@ impl Language {
         match self {
             Self::Go => "go",
             Self::Php => "php",
+            Self::Html => "html",
+            Self::JavaScript => "javascript",
+            Self::Markdown => "markdown",
+            Self::DotEnv => "dotenv",
             Self::Other => "plaintext",
         }
     }
@@ -44,8 +68,19 @@ impl Language {
         match self {
             Self::Go => "go",
             Self::Php => "php",
+            Self::Html => "html",
+            Self::JavaScript => "javascript",
+            Self::Markdown => "markdown",
+            // `.env` is shell-style; the Bash grammar highlights assignments
+            // and comments reasonably well.
+            Self::DotEnv => "bash",
             Self::Other => "text",
         }
+    }
+
+    /// Whether a language server can be started for this language.
+    pub fn has_language_server(self) -> bool {
+        matches!(self, Self::Go | Self::Php)
     }
 }
 
@@ -130,7 +165,11 @@ pub fn server_for(language: Language) -> Option<ServerSpec> {
                 find_tool("intelephense")
                     .map(|path| ServerSpec::new(path_of(path), &["--stdio"], "php"))
             }),
-        Language::Other => None,
+        Language::Other
+        | Language::Html
+        | Language::JavaScript
+        | Language::Markdown
+        | Language::DotEnv => None,
     }
 }
 
@@ -147,16 +186,62 @@ mod tests {
     }
 
     #[test]
+    fn detects_web_and_markup_languages() {
+        assert_eq!(Language::from_extension("html"), Language::Html);
+        assert_eq!(Language::from_extension("HTM"), Language::Html);
+        assert_eq!(Language::from_extension("js"), Language::JavaScript);
+        assert_eq!(Language::from_extension("mjs"), Language::JavaScript);
+        assert_eq!(Language::from_extension("jsx"), Language::JavaScript);
+        assert_eq!(Language::from_extension("md"), Language::Markdown);
+        assert_eq!(Language::from_extension("markdown"), Language::Markdown);
+        assert_eq!(Language::from_extension("env"), Language::DotEnv);
+    }
+
+    #[test]
+    fn detects_dotenv_files_by_name() {
+        assert_eq!(Language::from_path(Path::new(".env")), Language::DotEnv);
+        assert_eq!(
+            Language::from_path(Path::new(".env.local")),
+            Language::DotEnv
+        );
+        assert_eq!(
+            Language::from_path(Path::new("/srv/app/.env.production")),
+            Language::DotEnv
+        );
+        assert!(is_dotenv_name(".env"));
+        assert!(is_dotenv_name(".env.example"));
+        assert!(!is_dotenv_name(".gitignore"));
+        assert!(!is_dotenv_name("env"));
+    }
+
+    #[test]
     fn detects_from_path() {
         assert_eq!(Language::from_path(Path::new("main.go")), Language::Go);
         assert_eq!(Language::from_path(Path::new("index.php")), Language::Php);
         assert_eq!(Language::from_path(Path::new("README")), Language::Other);
+        assert_eq!(Language::from_path(Path::new("index.html")), Language::Html);
+        assert_eq!(
+            Language::from_path(Path::new("app.js")),
+            Language::JavaScript
+        );
+        assert_eq!(
+            Language::from_path(Path::new("NOTES.md")),
+            Language::Markdown
+        );
     }
 
     #[test]
     fn language_ids_match_lsp() {
         assert_eq!(Language::Go.language_id(), "go");
         assert_eq!(Language::Php.language_id(), "php");
+        assert_eq!(Language::Html.language_id(), "html");
+        assert_eq!(Language::JavaScript.language_id(), "javascript");
+        assert_eq!(Language::Markdown.language_id(), "markdown");
+        assert_eq!(Language::DotEnv.language_id(), "dotenv");
+        assert!(Language::Go.has_language_server());
+        assert!(Language::Php.has_language_server());
+        assert!(!Language::Html.has_language_server());
+        assert!(!Language::Other.has_language_server());
     }
 
     #[test]

@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use corvus_core::project::Language;
+use corvus_core::project::{Language, is_dotenv_name};
 use gpui_kit::component::tree::TreeItem;
 
 /// Upper bound for one rebuild. Protects the UI from pathological directories.
@@ -167,7 +167,9 @@ fn has_visible_children(path: &Path) -> bool {
 }
 
 fn is_ignored(name: &str) -> bool {
-    name.starts_with('.') || IGNORED_DIRS.contains(&name)
+    // `.env` files configure the project and are worth showing even though
+    // they are dotfiles.
+    (name.starts_with('.') && !is_dotenv_name(name)) || IGNORED_DIRS.contains(&name)
 }
 
 fn root_label(root: &Path) -> String {
@@ -362,7 +364,7 @@ pub fn server_name(language: Language) -> &'static str {
     match language {
         Language::Go => "gopls",
         Language::Php => "phpactor",
-        Language::Other => "language server",
+        _ => "language server",
     }
 }
 
@@ -379,7 +381,7 @@ pub fn wsl_server(map: &WslPathMap, unix_root: &str, language: Language) -> Opti
     let (name, args): (&str, &[&str]) = match language {
         Language::Go => ("gopls", &[]),
         Language::Php => ("phpactor", &["language-server"]),
-        Language::Other => return None,
+        _ => return None,
     };
 
     let home = unix_home(unix_root);
@@ -453,7 +455,7 @@ fn candidate_paths(language: Language, home: Option<&str>) -> Vec<String> {
                 paths.push(format!("{home}/.composer/vendor/bin/phpactor"));
                 paths.push(format!("{home}/.local/bin/phpactor"));
             }
-            Language::Other => {}
+            _ => {}
         }
     }
 
@@ -469,7 +471,7 @@ fn candidate_paths(language: Language, home: Option<&str>) -> Vec<String> {
         Language::Php => {
             paths.extend(["/usr/local/bin/phpactor", "/usr/bin/phpactor"].map(str::to_string))
         }
-        Language::Other => {}
+        _ => {}
     }
 
     paths
@@ -650,8 +652,11 @@ mod tests {
     #[test]
     fn ignores_hidden_and_generated_directories() {
         assert!(is_ignored(".git"));
+        assert!(is_ignored(".gitignore"));
         assert!(is_ignored("node_modules"));
         assert!(!is_ignored("crates"));
+        assert!(!is_ignored(".env"));
+        assert!(!is_ignored(".env.local"));
     }
 
     #[test]

@@ -10,13 +10,22 @@ name = "corvus-ide"
 path = "src/main.rs"
 
 [dependencies]
-gpui-kit = { version = "0.13", features = ["tree-sitter-go", "tree-sitter-php"] }
+gpui-kit = { version = "0.13", features = [
+    "tree-sitter-bash",
+    "tree-sitter-go",
+    "tree-sitter-html",
+    "tree-sitter-javascript",
+    "tree-sitter-markdown",
+    "tree-sitter-php",
+] }
 corvus-core = { path = "../core" }
 lsp-types = { version = "0.97", features = ["proposed"] }
 percent-encoding = "2"
 serde_json.workspace = true
 url.workspace = true
 smol = "2"
+portable-pty = "0.9"
+vt100 = "0.18"
 
 [build-dependencies]
 embed-resource = "3"
