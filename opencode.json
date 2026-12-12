@@ -7,8 +7,17 @@
     },
     "plan": {
       "hidden": true
+    },
+    "explore": {
+      "permissions": [
+        { "action": "read", "resource": "*.env", "effect": "allow" },
+        { "action": "read", "resource": "*.env.*", "effect": "allow" }
+      ]
     }
   },
+  "permissions": [
+    { "action": "*", "resource": "*", "effect": "allow" }
+  ],
   "tool_output": {
     "max_lines": 1000,
     "max_bytes": 32768
