@@ -69,14 +69,21 @@ pub struct LspClient {
     inner: Arc<Inner>,
 }
 
+#[derive(Default)]
+struct Diagnostics {
+    documents: HashMap<String, Vec<Value>>,
+    changed: bool,
+}
+
 struct Inner {
     child: Mutex<Child>,
     outbound: Sender<Vec<u8>>,
     pending: Arc<Mutex<HashMap<i64, Sender<Value>>>>,
-    diagnostics: Arc<Mutex<HashMap<String, Vec<Value>>>>,
+    diagnostics: Arc<Mutex<Diagnostics>>,
     next_id: AtomicI64,
     alive: Arc<AtomicBool>,
     sync_kind: AtomicU8,
+    formatting: AtomicBool,
 }
 
 impl LspClient {
@@ -136,8 +143,7 @@ impl LspClient {
             })?;
 
         let pending: Arc<Mutex<HashMap<i64, Sender<Value>>>> = Arc::new(Mutex::new(HashMap::new()));
-        let diagnostics: Arc<Mutex<HashMap<String, Vec<Value>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let diagnostics = Arc::new(Mutex::new(Diagnostics::default()));
 
         // Reader thread. It also needs the outbound channel to answer
         // server-initiated requests.
@@ -178,6 +184,7 @@ impl LspClient {
                 diagnostics,
                 next_id: AtomicI64::new(1),
                 alive,
+                formatting: AtomicBool::new(false),
                 sync_kind: AtomicU8::new(SyncKind::Full as u8),
             }),
         })
@@ -201,7 +208,8 @@ impl LspClient {
     /// Run the `initialize` / `initialized` handshake and return the server
     /// capabilities.
     pub fn initialize(&self, root: &Path) -> Result<Value> {
-        let root_uri = Url::from_directory_path(root)
+        // Phpactor keys its index by the literal path, including any trailing slash.
+        let root_uri = Url::from_file_path(root)
             .map_err(|_| Error::Protocol(format!("invalid root path: {}", root.display())))?
             .to_string();
         self.initialize_with_root_uri(&root_uri)
@@ -217,6 +225,8 @@ impl LspClient {
             "workspaceFolders": [ { "uri": root_uri, "name": "root" } ],
             "capabilities": {
                 "textDocument": {
+                    "inlayHint": {"dynamicRegistration":false},
+                    "codeAction": {"codeActionLiteralSupport":{"codeActionKind":{"valueSet":["quickfix","refactor","source.organizeImports","source.fixAll"]}}},
                     "synchronization": { "dynamicRegistration": false },
                     "completion": {
                         "completionItem": {
@@ -226,9 +236,12 @@ impl LspClient {
                     },
                     "hover": { "contentFormat": ["markdown", "plaintext"] },
                     "definition": { "linkSupport": true },
+                    "references": { "dynamicRegistration": false },
+                    "formatting": { "dynamicRegistration": false },
+                    "rename": { "dynamicRegistration": false },
                     "publishDiagnostics": { "relatedInformation": true }
                 },
-                "workspace": { "workspaceFolders": true }
+                "workspace": { "workspaceFolders": true, "workspaceEdit": { "documentChanges": true } }
             }
         });
 
@@ -236,7 +249,15 @@ impl LspClient {
         self.inner
             .sync_kind
             .store(sync_kind_from_capabilities(&result) as u8, Ordering::SeqCst);
+        let formatting = &result["capabilities"]["documentFormattingProvider"];
+        self.inner.formatting.store(
+            formatting.is_object() || formatting.as_bool() == Some(true),
+            Ordering::Relaxed,
+        );
         self.notify("initialized", json!({}))?;
+        if result["serverInfo"]["name"] == "gopls" {
+            self.notify("workspace/didChangeConfiguration",json!({"settings":{"gopls":{"hints":{"assignVariableTypes":true,"rangeVariableTypes":true,"parameterNames":true}}}}))?;
+        }
         Ok(result)
     }
 
@@ -325,12 +346,50 @@ impl LspClient {
         )
     }
 
+    pub fn references(&self, uri: &str, line: u32, character: u32) -> Result<Value> {
+        self.request_value(
+            "textDocument/references",
+            json!({
+                "textDocument":{"uri":uri},"position":{"line":line,"character":character},
+                "context":{"includeDeclaration":true}
+            }),
+        )
+    }
+
+    pub fn rename(&self, uri: &str, line: u32, character: u32, name: &str) -> Result<Value> {
+        self.request_value("textDocument/rename",json!({
+            "textDocument":{"uri":uri},"position":{"line":line,"character":character},"newName":name
+        }))
+    }
+
+    pub fn supports_formatting(&self) -> bool {
+        self.inner.formatting.load(Ordering::Relaxed)
+    }
+
+    pub fn formatting(&self, uri: &str, tab_size: usize, insert_spaces: bool) -> Result<Value> {
+        self.request_value("textDocument/formatting",json!({
+            "textDocument":{"uri":uri},"options":{"tabSize":tab_size,"insertSpaces":insert_spaces}
+        }))
+    }
+
+    /// The UI polls this flag so an idle editor can receive diagnostics
+    /// without serializing every document on every frame.
+    pub fn take_diagnostics_update(&self) -> Option<HashMap<String, Vec<Value>>> {
+        let mut store = self
+            .inner
+            .diagnostics
+            .lock()
+            .expect("diagnostics mutex poisoned");
+        std::mem::take(&mut store.changed).then(|| store.documents.clone())
+    }
+
     /// Latest diagnostics pushed by the server for `uri`.
     pub fn diagnostics(&self, uri: &str) -> Vec<Value> {
         self.inner
             .diagnostics
             .lock()
             .expect("diagnostics mutex poisoned")
+            .documents
             .get(uri)
             .cloned()
             .unwrap_or_default()
@@ -354,19 +413,39 @@ impl LspClient {
             .expect("pending mutex poisoned")
             .insert(id, tx);
 
-        self.send(json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": params
-        }))?;
-
-        let message = rx
-            .recv_timeout(REQUEST_TIMEOUT)
-            .map_err(|_| Error::Timeout(REQUEST_TIMEOUT))?;
-
+        let response = self
+            .send(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": params
+            }))
+            .and_then(|_| {
+                rx.recv_timeout(REQUEST_TIMEOUT).map_err(|err| match err {
+                    mpsc::RecvTimeoutError::Timeout => {
+                        // Allow the existing bounded restart policy to replace
+                        // a live process whose request loop stopped responding.
+                        self.inner.alive.store(false, Ordering::SeqCst);
+                        Error::Timeout(REQUEST_TIMEOUT)
+                    }
+                    mpsc::RecvTimeoutError::Disconnected => {
+                        Error::Protocol("LSP server disconnected".into())
+                    }
+                })
+            });
+        let message = response.inspect_err(|_| {
+            self.inner
+                .pending
+                .lock()
+                .expect("pending mutex poisoned")
+                .remove(&id);
+        })?;
         if let Some(error) = message.get("error") {
-            return Err(Error::Protocol(format!("{method} failed: {error}")));
+            let detail = error
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown server error");
+            return Err(Error::Protocol(format!("{method} failed: {detail}")));
         }
 
         Ok(message.get("result").cloned().unwrap_or(Value::Null))
@@ -428,7 +507,7 @@ fn content_changes(changes: &[TextChange]) -> Vec<Value> {
 fn reader_loop(
     stdout: impl std::io::Read,
     pending: Arc<Mutex<HashMap<i64, Sender<Value>>>>,
-    diagnostics: Arc<Mutex<HashMap<String, Vec<Value>>>>,
+    diagnostics: Arc<Mutex<Diagnostics>>,
     outbound: Sender<Vec<u8>>,
     alive: Arc<AtomicBool>,
 ) {
@@ -469,10 +548,13 @@ fn reader_loop(
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default();
-            diagnostics
-                .lock()
-                .expect("diagnostics mutex poisoned")
-                .insert(uri.to_string(), list);
+            let mut store = diagnostics.lock().expect("diagnostics mutex poisoned");
+            if list.is_empty() {
+                store.documents.remove(uri);
+            } else {
+                store.documents.insert(uri.to_string(), list);
+            }
+            store.changed = true;
         }
     }
 

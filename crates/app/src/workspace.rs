@@ -40,12 +40,77 @@ pub fn is_wsl_unc(path: &Path) -> bool {
         || value.starts_with("//wsl$/")
 }
 
+// GPUI tree items contain Rc state. Construct them on the UI thread.
+pub struct Entry {
+    id: String,
+    label: String,
+    expanded: bool,
+    children: Vec<Entry>,
+}
+
+impl Entry {
+    fn new(id: String, label: impl Into<String>) -> Self {
+        Self {
+            id,
+            label: label.into(),
+            expanded: false,
+            children: Vec::new(),
+        }
+    }
+
+    pub fn into_item(self) -> TreeItem {
+        self.children.into_iter().fold(
+            TreeItem::new(self.id, self.label).expanded(self.expanded),
+            |item, child| item.child(child.into_item()),
+        )
+    }
+}
+
 /// Build the visible portion of the file tree for `root`.
 ///
 /// Only expanded directories (`expanded`, plus the root) are read recursively.
-pub fn visible_items(root: &Path, expanded: &HashSet<PathBuf>) -> Vec<TreeItem> {
+pub fn visible_items(root: &Path, expanded: &HashSet<PathBuf>) -> Vec<Entry> {
     let mut budget = MAX_ENTRIES;
     vec![item_for(root, root_label(root), 0, expanded, &mut budget)]
+}
+
+pub fn remote_items(
+    root: &Path,
+    expanded: &HashSet<PathBuf>,
+    rows: &serde_json::Value,
+) -> Option<Vec<Entry>> {
+    fn branch(
+        path: &Path,
+        label: String,
+        expanded: &HashSet<PathBuf>,
+        rows: &serde_json::Value,
+    ) -> Option<Entry> {
+        let mut item = Entry::new(dir_id(path), label);
+        item.expanded = true;
+        for row in rows.as_array()? {
+            let name = row[0].as_str()?;
+            if !matches!(
+                Path::new(name).components().next(),
+                Some(std::path::Component::Normal(_))
+            ) || name.contains(['/', '\\'])
+            {
+                return None;
+            }
+            let child = path.join(name);
+            item.children.push(if !row[1].as_bool()? {
+                Entry::new(file_id(&child), name)
+            } else if expanded.contains(&child) {
+                branch(&child, name.to_owned(), expanded, &row[2])?
+            } else {
+                let mut b = Entry::new(dir_id(&child), name);
+                b.children
+                    .push(Entry::new(format!("\0placeholder:{}", child.display()), ""));
+                b
+            });
+        }
+        Some(item)
+    }
+    Some(vec![branch(root, root_label(root), expanded, rows)?])
 }
 
 /// Stable tree id for a directory: `d<TAB><path>`.
@@ -74,16 +139,16 @@ fn item_for(
     depth: usize,
     expanded: &HashSet<PathBuf>,
     budget: &mut usize,
-) -> TreeItem {
+) -> Entry {
     let is_root = depth == 0;
     let is_expanded = is_root || expanded.contains(path);
 
     let Ok(metadata) = std::fs::metadata(path) else {
-        return TreeItem::new(file_id(path), label);
+        return Entry::new(file_id(path), label);
     };
     let is_dir = metadata.is_dir();
-    let mut item = TreeItem::new(if is_dir { dir_id(path) } else { file_id(path) }, label)
-        .expanded(is_expanded);
+    let mut item = Entry::new(if is_dir { dir_id(path) } else { file_id(path) }, label);
+    item.expanded = is_expanded;
     if !is_dir {
         return item;
     }
@@ -106,16 +171,17 @@ fn item_for(
             let name = entry.file_name().to_string_lossy().into_owned();
             *budget = budget.saturating_sub(1);
             if file_type.is_dir() {
-                item = item.child(item_for(&child_path, name, depth + 1, expanded, budget));
+                item.children
+                    .push(item_for(&child_path, name, depth + 1, expanded, budget));
             } else {
-                item = item.child(TreeItem::new(file_id(&child_path), name));
+                item.children.push(Entry::new(file_id(&child_path), name));
             }
         }
     } else if *budget > 0 && has_visible_children(path) {
-        // `TreeItem` decides whether a row is a folder by looking at its
+        // `Entry` decides whether a row is a folder by looking at its
         // children. A placeholder keeps the arrow for a collapsed directory;
         // it is replaced the moment the directory is expanded.
-        item = item.child(TreeItem::new(
+        item.children.push(Entry::new(
             format!("\u{0}placeholder:{}", path.display()),
             "",
         ));
@@ -389,6 +455,33 @@ pub fn wsl_server(map: &WslPathMap, unix_root: &str, language: Language) -> Opti
         .into_iter()
         .find(|candidate| map.windows_path(candidate).is_file())?;
 
+    let mut command = wsl_command(map, unix_root, &server);
+    command.args(args);
+    Some(WslServer {
+        command,
+        label: format!("{name} (WSL)"),
+    })
+}
+
+pub fn wsl_command(map: &WslPathMap, unix_root: &str, server: &str) -> std::process::Command {
+    let path = wsl_path(unix_root);
+    let mut command = std::process::Command::new("wsl.exe");
+    command.args([
+        "-d",
+        &map.distro,
+        "--cd",
+        unix_root,
+        "--exec",
+        "/usr/bin/env",
+        &format!("PATH={path}"),
+        server,
+    ]);
+    command.current_dir("C:\\");
+    command
+}
+
+pub fn wsl_path(unix_root: &str) -> String {
+    let home = unix_home(unix_root);
     let mut path_parts: Vec<String> = Vec::new();
     if let Some(home) = &home {
         path_parts.push(format!("{home}/.config/herd-lite/bin"));
@@ -410,29 +503,8 @@ pub fn wsl_server(map: &WslPathMap, unix_root: &str, language: Language) -> Opti
         ]
         .map(str::to_string),
     );
-    let path = path_parts.join(":");
-
-    let mut command = std::process::Command::new("wsl.exe");
-    command.args([
-        "-d",
-        &map.distro,
-        "--cd",
-        unix_root,
-        "--",
-        "/usr/bin/env",
-        &format!("PATH={path}"),
-        &server,
-    ]);
-    command.args(args);
-    // Do not inherit a UNC working directory when launched from WSL.
-    command.current_dir("C:\\");
-
-    Some(WslServer {
-        command,
-        label: format!("{name} (WSL)"),
-    })
+    path_parts.join(":")
 }
-
 fn unix_home(unix_path: &str) -> Option<String> {
     let mut parts = unix_path.trim_start_matches('/').split('/');
     match (parts.next(), parts.next()) {
@@ -709,7 +781,7 @@ mod tests {
         let children = &items[0].children;
         let nested = children
             .iter()
-            .find(|item| item.label.as_ref() == "nested")
+            .find(|item| item.label == "nested")
             .expect("nested directory must be listed");
         assert!(
             !nested.children.is_empty(),

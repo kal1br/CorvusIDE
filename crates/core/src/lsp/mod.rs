@@ -1,9 +1,6 @@
-//! Minimal LSP client.
-//!
-//! This is intentionally *not* a full LSP implementation. It covers the slice
-//! the spike needs: `initialize`, document sync, completion, hover, definition
-//! and `publishDiagnostics`. It is enough to prove that a GPUI editor can be
-//! driven by a real language server (`gopls`, `phpactor`).
+//! LSP over stdio for local and WSL projects.
+//! Includes synchronization, diagnostics, completion, hover, definition,
+//! references, rename and formatting. The editor validates and applies edits.
 
 mod client;
 mod framing;

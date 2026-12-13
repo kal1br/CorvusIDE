@@ -1135,13 +1135,19 @@ dependencies = [
  "corvus-core",
  "embed-resource",
  "gpui-kit",
+ "jiff 0.2.46",
  "lsp-types",
  "percent-encoding",
  "portable-pty",
+ "rustix",
+ "serde",
  "serde_json",
+ "similar",
  "smol",
+ "tempfile",
  "url",
  "vt100",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

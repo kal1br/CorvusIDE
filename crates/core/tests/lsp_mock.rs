@@ -46,6 +46,9 @@ while True:
                        {"range": {"start": {"line": 0, "character": 0},
                                   "end": {"line": 0, "character": 1}},
                         "severity": 1, "message": "mock error"}]}})
+    elif method == "textDocument/didClose":
+        write_msg({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics",
+                   "params": {"uri": msg["params"]["textDocument"]["uri"], "diagnostics": []}})
     elif method == "textDocument/completion":
         write_msg({"jsonrpc": "2.0", "id": mid, "result": [{"label": "Greet", "kind": 3}]})
     elif mid is not None:
@@ -96,9 +99,14 @@ fn handshake_diagnostics_and_completion() {
         "expected one diagnostics notification"
     );
 
+    assert_eq!(client.take_diagnostics_update().unwrap()[uri], diagnostics);
+    assert!(client.take_diagnostics_update().is_none());
+    client.did_close(uri).unwrap();
+    // A round trip ensures the reader processed the empty notification first.
     let completion = client.completion(uri, 0, 0).expect("completion");
     assert_eq!(completion.as_array().map(Vec::len), Some(1));
     assert_eq!(completion[0]["label"], "Greet");
+    assert!(client.take_diagnostics_update().unwrap().is_empty());
 
     fs::remove_dir_all(&root).ok();
 }

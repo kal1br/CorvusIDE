@@ -11,7 +11,10 @@
 use std::{
     path::Path,
     process::{Command, Stdio},
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::Duration,
 };
 
@@ -89,8 +92,19 @@ impl Default for SearchOptions {
 /// than [`MAX_FILE_BYTES`] are skipped. The walk stops at `max_results`, after
 /// [`MAX_SEARCH_FILES`] files or [`MAX_SEARCH_BYTES`] read.
 pub fn search_local(root: &Path, index: &[String], query: &str, opts: &SearchOptions) -> Vec<Hit> {
+    search_local_cancellable(root, index, query, opts, &AtomicBool::new(false))
+}
+
+/// Stop scanning when a newer query supersedes the caller.
+pub fn search_local_cancellable(
+    root: &Path,
+    index: &[String],
+    query: &str,
+    opts: &SearchOptions,
+    cancel: &AtomicBool,
+) -> Vec<Hit> {
     let query = query.trim_end_matches(['\r', '\n']);
-    if query.is_empty() || opts.max_results == 0 {
+    if cancel.load(Ordering::Relaxed) || query.is_empty() || opts.max_results == 0 {
         return Vec::new();
     }
 
@@ -98,7 +112,10 @@ pub fn search_local(root: &Path, index: &[String], query: &str, opts: &SearchOpt
     let mut bytes_read = 0u64;
 
     for (scanned, relative) in index.iter().enumerate() {
-        if hits.len() >= opts.max_results || scanned >= MAX_SEARCH_FILES {
+        if cancel.load(Ordering::Relaxed)
+            || hits.len() >= opts.max_results
+            || scanned >= MAX_SEARCH_FILES
+        {
             break;
         }
 
@@ -122,7 +139,7 @@ pub fn search_local(root: &Path, index: &[String], query: &str, opts: &SearchOpt
         }
 
         let text = String::from_utf8_lossy(&bytes);
-        search_lines(relative, &text, query, opts, &mut hits);
+        search_lines(relative, &text, query, opts, &mut hits, cancel);
     }
 
     hits
@@ -134,8 +151,19 @@ pub fn search_local(root: &Path, index: &[String], query: &str, opts: &SearchOpt
 /// A timeout returns whatever was read before the process was killed (often
 /// nothing) instead of panicking.
 pub fn search_wsl(distro: &str, unix_root: &str, query: &str, opts: &SearchOptions) -> Vec<Hit> {
+    search_wsl_cancellable(distro, unix_root, query, opts, &AtomicBool::new(false))
+}
+
+/// Stop scanning when a newer query supersedes the caller.
+pub fn search_wsl_cancellable(
+    distro: &str,
+    unix_root: &str,
+    query: &str,
+    opts: &SearchOptions,
+    cancel: &AtomicBool,
+) -> Vec<Hit> {
     let query = query.trim_end_matches(['\r', '\n']);
-    if query.is_empty() || opts.max_results == 0 {
+    if cancel.load(Ordering::Relaxed) || query.is_empty() || opts.max_results == 0 {
         return Vec::new();
     }
 
@@ -163,11 +191,11 @@ pub fn search_wsl(distro: &str, unix_root: &str, query: &str, opts: &SearchOptio
     }
     command.arg("--").arg(query);
 
-    match run_with_timeout(command, WSL_TIMEOUT) {
+    match run_with_timeout(command, WSL_TIMEOUT, cancel) {
         Outcome::SpawnFailed => Vec::new(),
         Outcome::TimedOut(stdout) => parse_search_output(&stdout, query, opts),
-        Outcome::Finished { code, .. } if code == 127 => {
-            search_wsl_grep(distro, unix_root, query, opts)
+        Outcome::Finished { code: 127, .. } => {
+            search_wsl_grep(distro, unix_root, query, opts, cancel)
         }
         // `rg` exits 1 when there are no matches; other non-zero codes are
         // usually permission errors, but any output already printed is still
@@ -177,7 +205,13 @@ pub fn search_wsl(distro: &str, unix_root: &str, query: &str, opts: &SearchOptio
 }
 
 /// The `grep` fallback used when `rg` is not available in the distribution.
-fn search_wsl_grep(distro: &str, unix_root: &str, query: &str, opts: &SearchOptions) -> Vec<Hit> {
+fn search_wsl_grep(
+    distro: &str,
+    unix_root: &str,
+    query: &str,
+    opts: &SearchOptions,
+    cancel: &AtomicBool,
+) -> Vec<Hit> {
     let path = wsl_path(unix_root);
     let mut command = wsl_command(distro, unix_root, &path);
     command.args(["grep", "-r", "-n", "-I", "-F"]);
@@ -193,7 +227,7 @@ fn search_wsl_grep(distro: &str, unix_root: &str, query: &str, opts: &SearchOpti
     }
     command.args(["--", query, "."]);
 
-    match run_with_timeout(command, WSL_TIMEOUT) {
+    match run_with_timeout(command, WSL_TIMEOUT, cancel) {
         Outcome::TimedOut(stdout) => parse_search_output(&stdout, query, opts),
         Outcome::Finished { stdout, .. } => parse_search_output(&stdout, query, opts),
         Outcome::SpawnFailed => Vec::new(),
@@ -241,9 +275,16 @@ pub fn find_match(
     None
 }
 
-fn search_lines(path: &str, text: &str, query: &str, opts: &SearchOptions, hits: &mut Vec<Hit>) {
+fn search_lines(
+    path: &str,
+    text: &str,
+    query: &str,
+    opts: &SearchOptions,
+    hits: &mut Vec<Hit>,
+    cancel: &AtomicBool,
+) {
     for (number, raw) in text.lines().enumerate() {
-        if hits.len() >= opts.max_results {
+        if cancel.load(Ordering::Relaxed) || hits.len() >= opts.max_results {
             break;
         }
         let line = raw.strip_suffix('\r').unwrap_or(raw);
@@ -413,7 +454,7 @@ enum Outcome {
 
 /// Run `command`, collecting stdout on a helper thread so the caller can stop
 /// a hung process after `timeout`.
-fn run_with_timeout(mut command: Command, timeout: Duration) -> Outcome {
+fn run_with_timeout(mut command: Command, timeout: Duration, cancel: &AtomicBool) -> Outcome {
     use std::io::Read;
 
     let Ok(mut child) = command
@@ -435,7 +476,20 @@ fn run_with_timeout(mut command: Command, timeout: Duration) -> Outcome {
         let _ = sender.send(buffer);
     });
 
-    match receiver.recv_timeout(timeout) {
+    let deadline = std::time::Instant::now() + timeout;
+    let result = loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Outcome::TimedOut(Vec::new());
+        }
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        match receiver.recv_timeout(left.min(Duration::from_millis(40))) {
+            Err(mpsc::RecvTimeoutError::Timeout) if !left.is_zero() => continue,
+            result => break result,
+        }
+    };
+    match result {
         Ok(stdout) => {
             let code = child
                 .wait()
@@ -461,6 +515,21 @@ fn run_with_timeout(mut command: Command, timeout: Duration) -> Outcome {
 mod tests {
     use super::*;
     use std::{fs, path::PathBuf};
+
+    #[test]
+    fn cancelled_search_returns_no_results() {
+        let dir = temp_dir("cancel");
+        fs::write(dir.join("file"), "needle").unwrap();
+        let hits = search_local_cancellable(
+            &dir,
+            &["file".into()],
+            "needle",
+            &SearchOptions::default(),
+            &AtomicBool::new(true),
+        );
+        assert!(hits.is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(

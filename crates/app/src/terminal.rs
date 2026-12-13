@@ -41,9 +41,6 @@ fn debug_log(message: impl AsRef<str>) {
     }
 }
 
-/// Total height of the panel, header included. The app renders the panel with
-/// exactly this height so the emulated screen can size itself to fit.
-pub const PANEL_HEIGHT: f32 = 320.0;
 /// Height of the small toolbar above the screen.
 pub const HEADER_HEIGHT: f32 = 32.0;
 
@@ -51,6 +48,15 @@ pub const HEADER_HEIGHT: f32 = 32.0;
 const SCREEN_PADDING: f32 = 6.0;
 const DEFAULT_ROWS: u16 = 24;
 const DEFAULT_COLS: u16 = 100;
+
+fn grid_size(width: f32, height: f32, font_size: f32, line_height: f32) -> (u16, u16) {
+    let available_width = (width - 2. * SCREEN_PADDING).max(160.);
+    let available_height = (height - HEADER_HEIGHT - 2. * SCREEN_PADDING).max(40.);
+    let char_width = (font_size * 0.62).max(5.);
+    let cols = (available_width / char_width).floor().clamp(20., 400.) as u16;
+    let rows = (available_height / line_height).floor().clamp(3., 250.) as u16;
+    (rows, cols)
+}
 
 /// The shell process to start for a project.
 #[derive(Clone, Debug)]
@@ -63,6 +69,23 @@ pub struct TerminalLaunch {
 }
 
 impl TerminalLaunch {
+    pub fn task(root: &Path, map: Option<&WslPathMap>, mut args: Vec<String>) -> Self {
+        let mut launch = Self::for_project(root, map);
+        launch.label = args[0].clone();
+        if let Some(map) = map {
+            let path = crate::workspace::wsl_path(&map.unix_path(root).unwrap_or_default());
+            launch.args.extend([
+                "--exec".into(),
+                "/usr/bin/env".into(),
+                format!("PATH={path}"),
+            ]);
+            launch.args.extend(args)
+        } else {
+            launch.program = args.remove(0);
+            launch.args = args;
+        }
+        launch
+    }
     /// Pick the shell for the project. WSL projects get a shell inside the
     /// distribution so relative paths match the language server.
     pub fn for_project(root: &Path, map: Option<&WslPathMap>) -> Self {
@@ -143,8 +166,12 @@ struct ShellSession {
 
 fn spawn_shell(launch: &TerminalLaunch, rows: u16, cols: u16) -> Result<ShellSession, String> {
     debug_log(format!(
-        "spawn program={:?} args={:?} cwd={:?} size={}x{}",
-        launch.program, launch.args, launch.cwd, cols, rows
+        "spawn program={:?} args_count={} cwd={:?} size={}x{}",
+        launch.program,
+        launch.args.len(),
+        launch.cwd,
+        cols,
+        rows
     ));
     let pty = native_pty_system();
     let pair = pty
@@ -343,6 +370,7 @@ impl InputHandler for TerminalInputHandler {
 /// The terminal view. Owns the pty, the emulated screen and the keyboard focus
 /// handle; the toolbar around it lives in `IdeApp`.
 pub struct TerminalState {
+    pub(crate) panel_height: f32,
     focus_handle: FocusHandle,
     parser: vt100::Parser<TerminalCallbacks>,
     writer: Option<Box<dyn Write + Send>>,
@@ -358,6 +386,7 @@ pub struct TerminalState {
 impl TerminalState {
     pub fn new(launch: TerminalLaunch, cx: &mut Context<Self>) -> Self {
         let mut terminal = Self {
+            panel_height: 0.,
             focus_handle: cx.focus_handle(),
             parser: parser_for(DEFAULT_ROWS, DEFAULT_COLS),
             writer: None,
@@ -439,6 +468,9 @@ impl TerminalState {
     }
 
     /// Shell description shown in the panel header (`bash`, `WSL: Ubuntu`, ...).
+    pub fn running(&self) -> bool {
+        self.ended.is_none()
+    }
     pub fn shell_label(&self) -> &str {
         &self.launch.label
     }
@@ -514,14 +546,12 @@ impl TerminalState {
 
     /// Resize the emulated screen and the pty to the space the UI gives us.
     fn fit(&mut self, window: &Window, font_size: Pixels, line_height: f32) -> (u16, u16) {
-        let viewport = window.viewport_size();
-        // The terminal spans the full window width under the editor.
-        let available_width = (viewport.width.as_f32() - 2.0 * SCREEN_PADDING).max(160.0);
-        let available_height = (PANEL_HEIGHT - HEADER_HEIGHT - 2.0 * SCREEN_PADDING).max(40.0);
-        let char_width = (font_size.as_f32() * 0.62).max(5.0);
-
-        let cols = (available_width / char_width).floor().clamp(20.0, 400.0) as u16;
-        let rows = (available_height / line_height).floor().clamp(3.0, 100.0) as u16;
+        let (rows, cols) = grid_size(
+            window.viewport_size().width.as_f32(),
+            self.panel_height,
+            font_size.as_f32(),
+            line_height,
+        );
 
         if rows != self.rows || cols != self.cols {
             self.rows = rows;
@@ -989,6 +1019,14 @@ mod tests {
     use super::{TerminalCallbacks, control_byte, encode_keystroke, pty_axis, screen_contents};
     use gpui_kit::{Hsla, Keystroke, rgb};
     use std::num::NonZeroU16;
+
+    #[test]
+    fn changing_terminal_height_resizes_rows_without_changing_columns() {
+        let (rows, cols) = super::grid_size(1000., 320., 14., 18.);
+        assert_eq!(rows, 15);
+        assert_eq!(super::grid_size(1000., 500., 14., 18.), (rows + 10, cols));
+        assert_eq!(super::grid_size(1000., 100., 14., 18.), (3, cols));
+    }
 
     fn keystroke(source: &'static str) -> Keystroke {
         Keystroke::parse(source).expect("valid keystroke")

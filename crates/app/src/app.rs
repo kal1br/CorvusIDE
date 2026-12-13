@@ -12,7 +12,10 @@ use std::{
     hash::{Hash, Hasher},
     path::{Path, PathBuf},
     rc::Rc,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -46,20 +49,73 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::languages::highlighter_for;
-use crate::terminal::{HEADER_HEIGHT, PANEL_HEIGHT, TerminalLaunch, TerminalState};
+use crate::terminal::{HEADER_HEIGHT, TerminalLaunch, TerminalState};
 use crate::workspace::{self, WslDistro};
+
+use gpui_kit::component::Disableable;
+mod agent;
+mod changes;
+mod commands;
+mod database;
+mod debugger;
+mod editor_tools;
+mod edits;
+mod files;
+mod intelligence;
+mod opencode;
+mod panels;
+mod php_format;
+mod recovery;
+pub(crate) use recovery::install_panic_log;
+mod saving;
+mod session;
+mod snapshot;
+use saving::ActionAfterSave;
 
 actions!(
     ide,
     [
+        DebugStart,
+        DebugStop,
+        DebugNext,
+        DebugIn,
+        DebugOut,
+        TogglePoint,
+        InlineEdit,
+        ProjectSymbols,
+        CommentLines,
+        LineUp,
+        LineDown,
+        Palette,
+        SplitPane,
+        SourceControl,
+        NextMatch,
+        Outline,
+        GoLine,
+        BackJump,
+        ForwardJump,
+        RunTests,
+        ReplaceProject,
         OpenProject,
         QuickOpen,
         ProjectSearch,
         SaveFile,
+        RenameFile,
+        SaveAll,
+        ShowProblems,
+        NextProblem,
+        PrevProblem,
+        FindReferences,
+        RenameSymbol,
+        FormatFile,
         CloseTab,
         NextTab,
         PrevTab,
         ToggleTerminal,
+        ToggleOpenCode,
+        OpenCodeSelection,
+        OpenCodeEdit,
+        NewOpenCode,
         ToggleSidebar
     ]
 );
@@ -67,6 +123,11 @@ actions!(
 /// Which view the narrow activity bar shows in the left container.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SidebarView {
+    Database,
+    Debug,
+    Changes,
+    Problems,
+    References,
     Files,
     Search,
 }
@@ -74,6 +135,10 @@ enum SidebarView {
 /// One open file. The editor entity owns the document text and undo history;
 /// the rest is the per-file session state needed by the language server.
 struct Buffer {
+    baseline: Option<Arc<String>>,
+    mark_task: Option<Task<()>>,
+    gutter: gpui_kit::component::input::GutterDecorationCollection,
+
     id: u64,
     path: PathBuf,
     /// URI as the language server sees it (Linux path for WSL projects).
@@ -89,9 +154,6 @@ struct Buffer {
     /// Text as the language server last saw it. Used to build a ranged
     /// `didChange` from the previous and current snapshots.
     synced_text: String,
-    /// The file could not be read (binary, permission error, ...). The buffer
-    /// is editable, but saving is refused so a placeholder never overwrites it.
-    read_only: bool,
     /// `textDocument/didOpen` has been sent for this buffer.
     opened: bool,
     diagnostics: u64,
@@ -110,6 +172,9 @@ const PROJECT_SEARCH_DEBOUNCE: Duration = Duration::from_millis(250);
 /// A quick-open (`Ctrl+P`) session: the query field, the current filtered
 /// results and the highlighted row.
 struct QuickOpenState {
+    choices: Option<Vec<(String, commands::Choice)>>,
+    filtering: bool,
+    task: Option<Task<()>>,
     input: Entity<InputState>,
     results: Vec<source_index::Match>,
     selected: usize,
@@ -128,10 +193,18 @@ struct ProjectSearchState {
     /// Flat index into `results` (file headers are not selectable).
     selected: usize,
     searching: bool,
+    cancel: Arc<AtomicBool>,
+    task: Option<Task<()>>,
     /// Only the newest request may install its results.
     generation: u64,
     scroll: ScrollHandle,
     _subscription: Subscription,
+}
+
+impl Drop for ProjectSearchState {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
 }
 
 /// A language server process shared by every buffer of one language.
@@ -164,7 +237,30 @@ enum ClientLaunch {
 /// How many automatic restarts a crashed server gets before it is left off.
 const MAX_CLIENT_RESTARTS: u32 = 2;
 
+enum Jump {
+    Cursor(Position),
+    Lsp(lsp_types::Position),
+}
+
 pub struct IdeApp {
+    laravel: crate::laravel::Laravel,
+    laravel_request: u64,
+    database: database::Database,
+    debugger: debugger::Debugger,
+    tools: commands::Tools,
+    changes: changes::State,
+    agent: Option<agent::Agent>,
+    opencode: Option<opencode::Panel>,
+    intelligence: intelligence::Intelligence,
+    preferences: session::Preferences,
+    panel_save: Option<Task<()>>,
+    restoring: bool,
+    recovery: recovery::Recovery,
+    disk_checks: opencode::DiskChecks,
+    file_epoch: u64,
+    file_busy: bool,
+    navigation: u64,
+    project_request: u64,
     menu_bar: Entity<AppMenuBar>,
     tree: Entity<TreeState>,
     root: Option<PathBuf>,
@@ -173,6 +269,7 @@ pub struct IdeApp {
     buffers: Vec<Buffer>,
     active: Option<u64>,
     next_buffer_id: u64,
+    prompt_pending: bool,
     clients: HashMap<Language, ClientSlot>,
     client_restarts: HashMap<Language, u32>,
     next_client_attempt: u64,
@@ -187,8 +284,8 @@ pub struct IdeApp {
     sidebar_visible: bool,
     /// Fuzzy index of the current project's files, built in the background.
     index: Option<Arc<Vec<String>>>,
-    /// Project the index belongs to (or is being built for).
-    index_root: Option<PathBuf>,
+    tree_generation: u64,
+    index_pending: bool,
     index_building: bool,
     quick_open: Option<QuickOpenState>,
     project_search: Option<ProjectSearchState>,
@@ -198,6 +295,8 @@ pub struct IdeApp {
 impl IdeApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (root, file) = initial_target();
+        let preferences = session::Preferences::load();
+        let root = root.or_else(|| preferences.last_root());
 
         let tree = cx.new(|cx| TreeState::new(cx));
         let menu_bar = AppMenuBar::new(cx);
@@ -230,7 +329,33 @@ impl IdeApp {
             });
         });
 
+        let activation = cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() && this.root.is_some() && !this.prompt_pending {
+                this.refresh_files(cx);
+                this.git_refresh(cx);
+            }
+        });
+        Self::watch_diagnostics(cx);
+        Self::watch_recovery(window, cx);
         let mut app = Self {
+            laravel: Default::default(),
+            laravel_request: 0,
+            database: Default::default(),
+            debugger: Default::default(),
+            tools: Default::default(),
+            changes: Default::default(),
+            agent: None,
+            opencode: None,
+            intelligence: Default::default(),
+            preferences,
+            panel_save: None,
+            restoring: false,
+            recovery: Default::default(),
+            disk_checks: Default::default(),
+            file_epoch: 0,
+            file_busy: false,
+            navigation: 0,
+            project_request: 0,
             menu_bar,
             tree,
             root: None,
@@ -239,6 +364,7 @@ impl IdeApp {
             buffers: Vec::new(),
             active: None,
             next_buffer_id: 0,
+            prompt_pending: false,
             clients: HashMap::new(),
             client_restarts: HashMap::new(),
             next_client_attempt: 0,
@@ -252,23 +378,33 @@ impl IdeApp {
             sidebar_view: SidebarView::Files,
             sidebar_visible: true,
             index: None,
-            index_root: None,
+            tree_generation: 0,
+            index_pending: false,
             index_building: false,
             quick_open: None,
             project_search: None,
-            _subscriptions: vec![tree_subscription],
+            _subscriptions: vec![tree_subscription, activation],
         };
 
         if let Some(root) = root {
             app.open_project(root, file, window, cx);
         }
 
-        // Do not lose unsaved edits when the window is closed. If a save
-        // fails, keep the window open so the error in the status bar is seen.
         let this = cx.weak_entity();
-        window.on_window_should_close(cx, move |_window, cx| {
-            this.update(cx, |this, cx| this.save_all_dirty(cx))
-                .unwrap_or(true)
+        window.on_window_should_close(cx, move |window, cx| {
+            this.update(cx, |this, cx| {
+                if this.prompt_pending || this.file_busy {
+                    return false;
+                }
+                if !this.buffers.iter().any(|buffer| buffer.dirty) {
+                    this.checkpoint(true, true, cx);
+                    this.persist(cx);
+                    return true;
+                }
+                this.request_action(ActionAfterSave::Quit, window, cx);
+                false
+            })
+            .unwrap_or(false)
         });
 
         app
@@ -334,14 +470,59 @@ impl IdeApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Changing the project drops every buffer: persist unsaved edits first
-        // instead of silently losing them.
-        if !self.save_all_dirty(cx) {
-            return;
-        }
+        self.project_request += 1;
+        let request = self.project_request;
+        let view = cx.weak_entity();
+        window
+            .spawn(cx, async move |cx| {
+                let (root, exists) = smol::unblock(move || {
+                    let root = workspace::normalize_root(root);
+                    let exists = root.is_dir();
+                    (root, exists)
+                })
+                .await;
+                let _ = cx.update(|window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        if this.project_request != request {
+                            return;
+                        }
+                        if exists {
+                            this.request_action(
+                                ActionAfterSave::OpenProject(root, preferred),
+                                window,
+                                cx,
+                            );
+                        } else {
+                            this.status = format!("Папка недоступна: {}", root.display());
+                            cx.notify();
+                        }
+                    });
+                });
+            })
+            .detach();
+    }
 
-        let root = workspace::normalize_root(root);
+    fn replace_project(
+        &mut self,
+        root: PathBuf,
+        preferred: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.root.is_some() {
+            self.checkpoint(true, true, cx);
+            self.persist(cx);
+        }
+        self.file_epoch += 1;
         self.close_all_buffers(cx);
+        self.intelligence = Default::default();
+        self.opencode = None;
+        self.laravel = Default::default();
+        self.database = Default::default();
+        self.debugger = Default::default();
+        self.tools = Default::default();
+        self.changes = Default::default();
+        self.agent = None;
         self.clients.clear();
         self.client_restarts.clear();
         // A running shell keeps the old project's working directory.
@@ -349,7 +530,7 @@ impl IdeApp {
         // The file index and an open quick-open dialog belong to the old
         // project.
         self.index = None;
-        self.index_root = None;
+        self.index_pending = false;
         self.index_building = false;
         self.quick_open = None;
         self.project_search = None;
@@ -362,30 +543,15 @@ impl IdeApp {
         // Must be set before `rebuild_tree`: the tree reads `self.root`.
         self.root = Some(root.clone());
         self.path_map = workspace::WslPathMap::from_unc(&root);
+        self.start_agent(window, cx);
+        self.git_refresh(cx);
+        self.tree
+            .update(cx, |tree, cx| tree.set_items(Vec::new(), cx));
         self.expanded.clear();
         self.expanded.insert(root.clone());
+        self.begin_recovery(&root);
+        self.restore_tabs(root, preferred, window, cx);
         self.rebuild_tree(cx);
-
-        // The CLI may pass a path relative to the original working directory;
-        // make it absolute so it matches the paths produced by the tree.
-        let preferred = preferred.map(workspace::normalize_root);
-        let file = preferred.filter(|path| path.is_file()).or_else(|| {
-            if workspace::is_wsl_unc(&root) {
-                // Reading a WSL tree over 9P is slow: only look at the project
-                // root and its immediate subdirectories.
-                find_source_file(&root, 1)
-            } else {
-                find_source_file(&root, 4)
-            }
-        });
-
-        if let Some(file) = file {
-            self.open_file(file, window, cx);
-        } else {
-            self.active = None;
-            self.refresh_status();
-            cx.notify();
-        }
 
         // Reopen the terminal in the new project if it was visible.
         if self.terminal_visible {
@@ -461,9 +627,38 @@ impl IdeApp {
         let Some(root) = self.root.clone() else {
             return;
         };
-        let items = workspace::visible_items(&root, &self.expanded);
-        self.tree.update(cx, |tree, cx| tree.set_items(items, cx));
-        cx.notify();
+        let expanded = self.expanded.clone();
+        self.tree_generation += 1;
+        let generation = self.tree_generation;
+        let agent = self.agent.clone();
+        cx.spawn(async move |this, cx| {
+            let items = smol::unblock(move || {
+                agent
+                    .and_then(|a| a.tree(&expanded))
+                    .unwrap_or_else(|| workspace::visible_items(&root, &expanded))
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.tree_generation != generation {
+                    return;
+                }
+                let items: Vec<_> = items.into_iter().map(workspace::Entry::into_item).collect();
+                this.tree.update(cx, |tree, cx| {
+                    let selection = tree.selected_item().cloned();
+                    tree.set_items(items, cx);
+                    if let Some(item) = selection {
+                        tree.set_selected_item(Some(&item), cx);
+                    }
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn refresh_files(&mut self, cx: &mut Context<Self>) {
+        self.rebuild_tree(cx);
+        self.start_index_build(cx);
     }
 
     /// Build the quick-open file index away from the UI thread.
@@ -474,14 +669,12 @@ impl IdeApp {
         let Some(root) = self.root.clone() else {
             return;
         };
-        if self.index_root.as_deref() == Some(root.as_path()) && self.index.is_some() {
+        if self.index_building {
+            self.index_pending = true;
             return;
         }
-
-        self.index = None;
-        self.index_root = Some(root.clone());
         self.index_building = true;
-        self.refresh_quick_open(cx);
+        let start = std::time::Instant::now();
 
         let generation = self.project_generation;
         // WSL projects are indexed inside the distribution: a UNC walk over
@@ -499,8 +692,13 @@ impl IdeApp {
         });
         cx.spawn(async move |this, cx| {
             let files = task.await;
-            this.update(cx, |this, cx| this.on_index_ready(generation, files, cx))
-                .ok();
+            this.update(cx, |this, cx| {
+                if generation == this.project_generation {
+                    this.tools.index_ms = start.elapsed().as_millis();
+                }
+                this.on_index_ready(generation, files, cx)
+            })
+            .ok();
         })
         .detach();
     }
@@ -509,12 +707,39 @@ impl IdeApp {
         if generation != self.project_generation {
             return;
         }
-        self.index = Some(Arc::new(files));
         self.index_building = false;
-        if self.quick_open.is_some() {
+        if std::mem::take(&mut self.index_pending) {
+            self.start_index_build(cx);
+            return;
+        }
+        let changed = self.index.as_deref() != Some(&files);
+        let files = Arc::new(files);
+        self.index = Some(files.clone());
+        if files
+            .iter()
+            .any(|name| name == "artisan" || name == "routes/web.php")
+            && let Some(root) = self.root.clone()
+        {
+            self.laravel_request += 1;
+            let token = self.laravel_request;
+            cx.spawn(async move |v, c| {
+                let index =
+                    smol::unblock(move || crate::laravel::Laravel::build(&root, &files)).await;
+                let _ = v.update(c, |a, _| {
+                    if generation == a.project_generation && token == a.laravel_request {
+                        a.laravel.replace(index)
+                    }
+                });
+            })
+            .detach();
+        }
+        if changed && self.quick_open.is_some() {
             self.refresh_quick_open(cx);
         }
-        if self.project_search.is_some() {
+        if changed
+            && self.project_search.is_some()
+            && (self.path_map.is_none() || self.sidebar_view == SidebarView::Search)
+        {
             // The panel was waiting for the index; run the pending query now.
             self.schedule_project_search(false, cx);
         }
@@ -531,6 +756,14 @@ impl IdeApp {
     }
 
     fn open_quick_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.picker(None, window, cx)
+    }
+    fn picker(
+        &mut self,
+        choices: Option<Vec<(String, commands::Choice)>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.root.is_none() {
             self.status = "Сначала откройте проект".to_string();
             cx.notify();
@@ -540,14 +773,23 @@ impl IdeApp {
             return;
         }
 
-        let input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Начните вводить имя файла…"));
+        let files = choices.is_none();
+        let input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(if files {
+                "Начните вводить имя файла…"
+            } else {
+                "Введите команду или имя…"
+            })
+        });
         let subscription = cx.subscribe(&input, |this, _input, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 this.refresh_quick_open(cx);
             }
         });
         self.quick_open = Some(QuickOpenState {
+            choices,
+            filtering: false,
+            task: None,
             input: input.clone(),
             results: Vec::new(),
             selected: 0,
@@ -557,7 +799,7 @@ impl IdeApp {
         self.refresh_quick_open(cx);
         input.update(cx, |input, cx| input.focus(window, cx));
 
-        if self.index.is_none() && !self.index_building {
+        if files && !self.index_building {
             self.start_index_build(cx);
         }
         cx.notify();
@@ -576,22 +818,45 @@ impl IdeApp {
 
     /// Re-run the current query against the index and select the best match.
     fn refresh_quick_open(&mut self, cx: &mut Context<Self>) {
-        let Some(open) = &self.quick_open else {
-            return;
-        };
-        let query = open.input.read(cx).value().to_string();
-        let results = match &self.index {
-            Some(index) => source_index::filter(index, &query, QUICK_OPEN_LIMIT),
-            None => Vec::new(),
-        };
-
         let Some(open) = &mut self.quick_open else {
             return;
         };
-        open.results = results;
+        let query = open.input.read(cx).value().to_string();
+        open.task = None;
+        open.filtering = false;
+        open.results.clear();
         open.selected = 0;
-        // A new query starts at the top of the list.
         open.scroll.scroll_to_item(0);
+        if let Some(choices) = &open.choices {
+            open.results = source_index::filter(
+                &choices
+                    .iter()
+                    .map(|(name, _)| name.clone())
+                    .collect::<Vec<_>>(),
+                &query,
+                QUICK_OPEN_LIMIT,
+            );
+        } else if let Some(index) = self.index.clone() {
+            if query.is_empty() || index.len() < 2000 {
+                open.results = source_index::filter(&index, &query, QUICK_OPEN_LIMIT);
+            } else {
+                open.filtering = true;
+                open.task = Some(cx.spawn(async move |this, cx| {
+                    smol::Timer::after(Duration::from_millis(35)).await;
+                    let results = smol::unblock(move || {
+                        source_index::filter(&index, &query, QUICK_OPEN_LIMIT)
+                    })
+                    .await;
+                    let _ = this.update(cx, |this, cx| {
+                        if let Some(open) = &mut this.quick_open {
+                            open.results = results;
+                            open.filtering = false;
+                            cx.notify();
+                        }
+                    });
+                }));
+            }
+        }
         cx.notify();
     }
 
@@ -634,6 +899,17 @@ impl IdeApp {
             return;
         };
 
+        if let Some(choice) = self
+            .quick_open
+            .as_ref()
+            .and_then(|o| o.choices.as_ref())
+            .and_then(|v| v.iter().find(|(name, _)| *name == found.path))
+            .map(|(_, c)| c.clone())
+        {
+            self.close_quick_open(window, cx);
+            self.execute_choice(choice, window, cx);
+            return;
+        }
         let relative = found.path.replace('/', std::path::MAIN_SEPARATOR_STR);
         self.close_quick_open(window, cx);
         self.open_file(root.join(relative), window, cx);
@@ -665,14 +941,15 @@ impl IdeApp {
                 results: Vec::new(),
                 selected: 0,
                 searching: false,
+                cancel: Arc::default(),
+                task: None,
                 generation: 0,
                 scroll: ScrollHandle::new(),
                 _subscription: subscription,
             });
-
-            if self.index.is_none() && !self.index_building {
-                self.start_index_build(cx);
-            }
+        }
+        if !self.index_building && self.path_map.is_none() {
+            self.start_index_build(cx);
         }
 
         if let Some(search) = &self.project_search {
@@ -720,7 +997,10 @@ impl IdeApp {
                 }
                 cx.notify();
             }
+            SidebarView::Database | SidebarView::Debug => cx.notify(),
+            SidebarView::Changes => self.git_refresh(cx),
             SidebarView::Search => self.show_project_search(window, cx),
+            SidebarView::Problems | SidebarView::References => cx.notify(),
         }
     }
 
@@ -755,6 +1035,10 @@ impl IdeApp {
         let Some(search) = self.project_search.as_mut() else {
             return;
         };
+        search.cancel.store(true, Ordering::Relaxed);
+        search.task = None;
+        search.cancel = Arc::default();
+        let cancel = search.cancel.clone();
         search.generation += 1;
         let generation = search.generation;
         let query = search.input.read(cx).value().to_string();
@@ -773,6 +1057,7 @@ impl IdeApp {
             cx.notify();
             return;
         }
+        search.results.clear();
         search.searching = true;
 
         let opts = SearchOptions {
@@ -782,31 +1067,26 @@ impl IdeApp {
         };
         let project_generation = self.project_generation;
 
-        let task = cx.background_spawn(async move {
-            smol::unblock(move || {
-                if debounce {
-                    std::thread::sleep(PROJECT_SEARCH_DEBOUNCE);
-                }
-                match wsl {
-                    Some((distro, unix_root)) => {
-                        project_search::search_wsl(&distro, &unix_root, &query, &opts)
-                    }
-                    None => match index {
-                        Some(index) => project_search::search_local(&root, &index, &query, &opts),
-                        None => Vec::new(),
-                    },
-                }
+        search.task = Some(cx.spawn(async move |this, cx| {
+            if debounce {
+                smol::Timer::after(PROJECT_SEARCH_DEBOUNCE).await;
+            }
+            let hits = smol::unblock(move || match wsl {
+                Some((distro, unix_root)) => project_search::search_wsl_cancellable(
+                    &distro, &unix_root, &query, &opts, &cancel,
+                ),
+                None => match index {
+                    Some(index) => project_search::search_local_cancellable(
+                        &root, &index, &query, &opts, &cancel,
+                    ),
+                    None => Vec::new(),
+                },
             })
-            .await
-        });
-        cx.spawn(async move |this, cx| {
-            let hits = task.await;
-            this.update(cx, |this, cx| {
-                this.on_project_search_ready(project_generation, generation, hits, cx);
-            })
-            .ok();
-        })
-        .detach();
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                this.on_project_search_ready(project_generation, generation, hits, cx)
+            });
+        }));
         cx.notify();
     }
 
@@ -873,10 +1153,8 @@ impl IdeApp {
         };
 
         let path = root.join(hit.path.replace('/', std::path::MAIN_SEPARATOR_STR));
-        let range = hit_range(&path, hit.line, hit.column);
-        // Keep the search view open, like VS Code: the next hit is one click
-        // away. `open_file_at` moves focus to the editor.
-        self.open_file_at(path, range, window, cx);
+        let pos = Position::new(hit.line.saturating_sub(1), hit.column.saturating_sub(1));
+        self.load_file(path, Some(Jump::Cursor(pos)), window, cx);
     }
 
     fn toggle_project_search_case(&mut self, cx: &mut Context<Self>) {
@@ -894,27 +1172,108 @@ impl IdeApp {
     }
 
     fn open_file(&mut self, file: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        // Already open: just activate it, keeping unsaved edits.
-        if let Some(id) = self
-            .buffers
-            .iter()
-            .find(|buffer| buffer.path == file)
-            .map(|buffer| buffer.id)
+        if matches!(
+            file.extension().and_then(|x| x.to_str()),
+            Some("sqlite" | "db" | "sqlite3")
+        ) && let Some(r) = &self.root
+            && let Ok(rel) = file.strip_prefix(r)
         {
-            self.activate_buffer(id, window, cx);
+            self.open_db(
+                rel.to_string_lossy()
+                    .replace(std::path::MAIN_SEPARATOR, "/"),
+                cx,
+            );
             return;
         }
+        self.load_file(file, None, window, cx);
+    }
 
+    fn load_file(
+        &mut self,
+        file: PathBuf,
+        jump: Option<Jump>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.remember_jump(&file, jump.is_some(), cx);
+        if self.sidebar_view == SidebarView::Database {
+            self.sidebar_view = SidebarView::Files
+        }
+        self.changes.selection += 1;
+        self.changes.preview = None;
+        self.navigation += 1;
+        if let Some(b) = self.buffers.iter().find(|b| b.path == file) {
+            self.activate_buffer(b.id, window, cx);
+            if let Some(jump) = jump {
+                self.jump_to(jump, window, cx);
+            }
+            return;
+        }
+        let epoch = self.file_epoch;
+        let request = self.navigation;
+        let view = cx.weak_entity();
+        let reader = self.agent.clone();
+        let start = std::time::Instant::now();
+        window
+            .spawn(cx, async move |cx| {
+                let (file, result) = smol::unblock(move || {
+                    let text = reader
+                        .and_then(|a| a.read(&file))
+                        .map(Ok)
+                        .unwrap_or_else(|| fs::read_to_string(&file));
+                    (file, text)
+                })
+                .await;
+                let _ = cx.update(|window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        if this.file_epoch != epoch {
+                            return;
+                        }
+                        if let Some(b) = this.buffers.iter().find(|b| b.path == file) {
+                            if request == this.navigation {
+                                this.activate_buffer(b.id, window, cx);
+                                if let Some(jump) = jump {
+                                    this.jump_to(jump, window, cx);
+                                }
+                            }
+                            return;
+                        }
+                        match result {
+                            Ok(text) => {
+                                let previous = this.active;
+                                this.install_file(file, text, window, cx);
+                                this.tools.read_ms = start.elapsed().as_millis();
+                                if let Some(jump) = jump {
+                                    this.jump_to(jump, window, cx);
+                                }
+                                if request != this.navigation
+                                    && let Some(id) = previous
+                                {
+                                    this.activate_buffer(id, window, cx);
+                                }
+                            }
+                            Err(err) => {
+                                this.status =
+                                    format!("Не удалось прочитать {}: {err}", file.display());
+                                cx.notify();
+                            }
+                        }
+                    });
+                });
+            })
+            .detach();
+    }
+
+    fn install_file(
+        &mut self,
+        file: PathBuf,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let language = Language::from_path(&file);
-        let (text, read_error) = match fs::read_to_string(&file) {
-            Ok(text) => (text, None),
-            Err(err) => (
-                String::new(),
-                Some(format!("Не удалось прочитать {}: {err}", file.display())),
-            ),
-        };
         let uri = self.uri_for(&file);
-        let read_only = read_error.is_some();
+
         let client = if uri.is_empty() || !language.has_language_server() {
             None
         } else {
@@ -924,21 +1283,35 @@ impl IdeApp {
         let editor = cx.new(|cx| {
             EditorState::new(window, cx)
                 .language(highlighter_for(language).name().to_string())
-                .line_number(true)
-                .indent_guides(true)
-                .tab_size(TabSize {
-                    tab_size: 4,
-                    hard_tabs: false,
-                })
-                .soft_wrap(false)
+                .searchable(true)
+                .folding(true)
+                .gutter_decorations_width(px(4.))
+                .line_number(self.preferences.numbers)
+                .indent_guides(self.preferences.guides)
+                .tab_size(self.preferences.tab_size())
+                .soft_wrap(self.preferences.wrap)
                 .default_value(text.clone())
                 .placeholder("Начните печатать")
         });
 
         let id = self.next_buffer_id;
         self.next_buffer_id += 1;
-        let subscription = cx.subscribe(&editor, move |this, _editor, _: &InputEvent, cx| {
-            this.on_edit(id, cx);
+        let subscription = cx.subscribe(&editor, move |this, _editor, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Focus)
+                && this.tools.split == Some(id)
+                && this.active != Some(id)
+            {
+                this.tools.select(this.active, id);
+                this.active = Some(id);
+                this.navigation += 1;
+                this.changes.preview = None;
+                this.sync_diagnostics(cx);
+                this.refresh_status();
+                cx.notify()
+            }
+            if matches!(event, InputEvent::Change) {
+                this.on_edit(id, cx);
+            }
         });
 
         let mut opened = false;
@@ -949,7 +1322,11 @@ impl IdeApp {
             }
         }
 
+        let gutter = editor.update(cx, |s, c| s.create_gutter_decorations_collection(vec![], c));
         let buffer = Buffer {
+            gutter,
+            baseline: None,
+            mark_task: None,
             id,
             path: file.clone(),
             uri,
@@ -958,8 +1335,7 @@ impl IdeApp {
             version: 1,
             dirty: false,
             saved_text: text.clone(),
-            synced_text: text.clone(),
-            read_only,
+            synced_text: text,
             opened,
             diagnostics: 0,
             _subscription: subscription,
@@ -968,11 +1344,11 @@ impl IdeApp {
             self.attach_providers(&buffer, client, cx);
         }
         self.buffers.push(buffer);
+        self.mark_changes(id, true, cx);
+        self.tools.select(self.active, id);
         self.active = Some(id);
+        self.sync_diagnostics(cx);
         self.refresh_status();
-        if let Some(err) = read_error {
-            self.status = err;
-        }
         focus_editor(&editor, window, cx);
         cx.notify();
     }
@@ -1139,6 +1515,8 @@ impl IdeApp {
                 let lsp = state.lsp_mut();
                 lsp.completion_provider = None;
                 lsp.hover_provider = None;
+                lsp.code_action_providers.clear();
+                lsp.inlay_hint_provider = None;
                 lsp.definition_provider = None;
                 lsp.show_document = None;
                 if let Some(set) = state.diagnostics_mut() {
@@ -1166,6 +1544,7 @@ impl IdeApp {
         for language in &dead {
             let language = *language;
             self.clients.remove(&language);
+            self.clear_problems(language);
             self.detach_providers(language, cx);
             for index in 0..self.buffers.len() {
                 if self.buffers[index].language == language {
@@ -1203,10 +1582,15 @@ impl IdeApp {
 
     fn attach_providers(&self, buffer: &Buffer, client: Arc<LspClient>, cx: &mut Context<Self>) {
         let providers = Rc::new(crate::providers::LspProviders {
+            laravel: self.laravel.clone(),
+            cache: Default::default(),
             client,
             uri: buffer.uri.clone(),
             language_id: buffer.language.language_id().to_string(),
-            model: self.model.clone(),
+            model: self
+                .model
+                .clone()
+                .filter(|_| !opencode::sensitive(&buffer.path)),
             path_map: self.path_map.clone(),
         });
 
@@ -1215,21 +1599,39 @@ impl IdeApp {
         // current document.
         let this = cx.weak_entity();
         let path_map = self.path_map.clone();
+        let source = buffer.editor.downgrade();
         let show_document: ShowDocumentHandler = Rc::new(move |params, window, cx| {
             let Some(path) = target_path(&path_map, &params.uri) else {
                 return false;
             };
             let selection = params.selection;
-            this.update(cx, |this, cx| {
-                this.open_file_at(path, selection, window, cx);
-            })
-            .is_ok()
+            // GPUI calls show_document while it holds the source editor's
+            // mutable lease. Even focusing that same tab would reborrow it.
+            let this = this.clone();
+            let source = source.clone();
+            window.defer(cx, move |window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(editor) = source.upgrade()
+                        && this.active_editor().as_ref() == Some(&editor)
+                    {
+                        this.open_file_at(path, selection, window, cx);
+                    }
+                });
+            });
+            true
         });
 
         buffer.editor.update(cx, |state, cx| {
             let lsp = state.lsp_mut();
             lsp.completion_provider = Some(providers.clone());
             lsp.hover_provider = Some(providers.clone());
+            if buffer.language == Language::Go {
+                lsp.inlay_hint_provider = Some(providers.clone());
+            }
+            lsp.code_action_providers = vec![Rc::new(changes::Actions::new(
+                providers.clone(),
+                buffer.path.clone(),
+            ))];
             lsp.definition_provider = Some(providers);
             lsp.show_document = Some(show_document);
             // Providers attached after the first paint need an explicit
@@ -1245,29 +1647,33 @@ impl IdeApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_file(path, window, cx);
-        let Some(range) = selection else {
-            return;
-        };
-        let Some(id) = self.active else {
-            return;
-        };
-        let Some(editor) = self
-            .buffers
-            .iter()
-            .find(|buffer| buffer.id == id)
-            .map(|buffer| buffer.editor.clone())
-        else {
+        self.load_file(
+            path,
+            selection.map(|range| Jump::Lsp(range.start)),
+            window,
+            cx,
+        );
+    }
+
+    fn jump_to(&self, jump: Jump, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.active_editor() else {
             return;
         };
         editor.update(cx, |state, cx| {
-            let text = state.text().clone();
-            let position = lsp_position_to_char(&text, &range.start);
+            let position = match jump {
+                Jump::Cursor(pos) => pos,
+                Jump::Lsp(pos) => lsp_position_to_char(state.text(), &pos),
+            };
             state.set_cursor_position(position, window, cx);
         });
     }
 
     fn activate_buffer(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sidebar_view == SidebarView::Database {
+            self.sidebar_view = SidebarView::Files
+        }
+        self.changes.selection += 1;
+        self.changes.preview = None;
         let Some(editor) = self
             .buffers
             .iter()
@@ -1277,7 +1683,9 @@ impl IdeApp {
             return;
         };
 
+        self.tools.select(self.active, id);
         self.active = Some(id);
+        self.sync_diagnostics(cx);
         self.refresh_status();
         focus_editor(&editor, window, cx);
         cx.notify();
@@ -1285,7 +1693,7 @@ impl IdeApp {
 
     fn close_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(id) = self.active {
-            self.close_buffer(id, window, cx);
+            self.request_action(ActionAfterSave::Close(id), window, cx);
         }
     }
 
@@ -1305,18 +1713,10 @@ impl IdeApp {
         self.activate_buffer(id, window, cx);
     }
 
-    fn close_buffer(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+    fn remove_buffer(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(index) = self.buffers.iter().position(|buffer| buffer.id == id) else {
             return;
         };
-
-        // Never drop unsaved text. If saving fails, the tab stays open. A
-        // buffer whose file could not be read has nothing to write back, so it
-        // may be closed without a save.
-        if self.buffers[index].dirty && !self.buffers[index].read_only && !self.save_buffer(id, cx)
-        {
-            return;
-        }
 
         if self.buffers[index].opened
             && let Some(ClientSlot::Ready { client, .. }) =
@@ -1326,6 +1726,8 @@ impl IdeApp {
         }
 
         self.buffers.remove(index);
+        self.tools.forget(id);
+        self.checkpoint(true, false, cx);
         if self.active != Some(id) {
             self.refresh_status();
             cx.notify();
@@ -1337,6 +1739,9 @@ impl IdeApp {
         } else {
             Some(self.buffers[index.min(self.buffers.len() - 1)].id)
         };
+        if self.tools.split == next {
+            self.tools.split = None
+        }
         self.active = next;
         match next {
             Some(next) => self.activate_buffer(next, window, cx),
@@ -1360,113 +1765,51 @@ impl IdeApp {
         self.active = None;
     }
 
-    fn save_active(&mut self, cx: &mut Context<Self>) {
-        let Some(id) = self.active else {
+    fn save_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.active {
+            self.request_action(ActionAfterSave::Save(id), window, cx);
+        } else {
             self.status = "Нечего сохранять: файл не открыт".to_string();
             cx.notify();
-            return;
-        };
-        self.save_buffer(id, cx);
-    }
-
-    fn save_all_dirty(&mut self, cx: &mut Context<Self>) -> bool {
-        let ids: Vec<u64> = self
-            .buffers
-            .iter()
-            .filter(|buffer| buffer.dirty && !buffer.read_only)
-            .map(|buffer| buffer.id)
-            .collect();
-        ids.into_iter().all(|id| self.save_buffer(id, cx))
-    }
-
-    fn save_buffer(&mut self, id: u64, cx: &mut Context<Self>) -> bool {
-        let Some(index) = self.buffers.iter().position(|buffer| buffer.id == id) else {
-            return false;
-        };
-        let (path, language, uri, opened, read_only, text) = {
-            let buffer = &self.buffers[index];
-            (
-                buffer.path.clone(),
-                buffer.language,
-                buffer.uri.clone(),
-                buffer.opened,
-                buffer.read_only,
-                buffer.editor.read(cx).text().to_string(),
-            )
-        };
-
-        if read_only {
-            self.status = format!("Нельзя сохранить {}: файл не был прочитан", path.display());
-            cx.notify();
-            return false;
-        }
-
-        match write_atomic(&path, &text) {
-            Ok(()) => {
-                self.buffers[index].dirty = false;
-                self.buffers[index].saved_text = text;
-                if opened
-                    && let Some(ClientSlot::Ready { client, .. }) = self.clients.get(&language)
-                {
-                    let _ = client.did_save(&uri);
-                }
-                self.refresh_status();
-                self.status.push_str("  ·  сохранено");
-                cx.notify();
-                true
-            }
-            Err(err) => {
-                self.status = format!("Не удалось сохранить {}: {err}", path.display());
-                cx.notify();
-                false
-            }
         }
     }
 
     fn on_edit(&mut self, id: u64, cx: &mut Context<Self>) {
-        let active = self.active;
-        let (language, uri, version, text, opened, change) =
-            match self.buffers.iter_mut().find(|buffer| buffer.id == id) {
-                Some(buffer) => {
-                    buffer.version += 1;
-                    let text = buffer.editor.read(cx).text().to_string();
-                    buffer.dirty = text != buffer.saved_text;
-                    let change = change_between(&buffer.synced_text, &text);
-                    buffer.synced_text = text.clone();
-                    (
-                        buffer.language,
-                        buffer.uri.clone(),
-                        buffer.version,
-                        text,
-                        buffer.opened,
-                        change,
-                    )
-                }
-                None => return,
-            };
-
-        if active == Some(id) {
-            self.refresh_status();
-        }
-
-        if opened
-            && !uri.is_empty()
-            && let Some(ClientSlot::Ready { client, .. }) = self.clients.get(&language)
+        let start = std::time::Instant::now();
+        let Some(buffer) = self.buffers.iter_mut().find(|b| b.id == id) else {
+            return;
+        };
+        buffer.version += 1;
+        let text = buffer.editor.read(cx).text();
+        buffer.dirty = text != buffer.saved_text.as_str();
+        self.recovery.changed = true;
+        if buffer.opened
+            && let Some(ClientSlot::Ready { client, .. }) = self.clients.get(&buffer.language)
         {
             let result = match client.sync_kind() {
-                SyncKind::Incremental => match change {
-                    Some(change) => {
-                        client.did_change_incremental(&uri, version, std::slice::from_ref(&change))
+                SyncKind::Incremental => {
+                    let text = text.to_string();
+                    let change = change_between(&buffer.synced_text, &text);
+                    buffer.synced_text = text;
+                    match change {
+                        Some(change) => {
+                            client.did_change_incremental(&buffer.uri, buffer.version, &[change])
+                        }
+                        None => Ok(()),
                     }
-                    None => Ok(()),
-                },
-                SyncKind::Full => client.did_change(&uri, version, &text),
+                }
+                SyncKind::Full => client.did_change(&buffer.uri, buffer.version, &text.to_string()),
                 SyncKind::None => Ok(()),
             };
             if let Err(err) = result {
                 eprintln!("[corvus] didChange failed: {err}");
             }
         }
+        self.mark_changes(id, false, cx);
+        if self.active == Some(id) {
+            self.refresh_status();
+        }
+        self.tools.edit_us = start.elapsed().as_micros();
         cx.notify();
     }
 
@@ -1591,7 +1934,10 @@ impl IdeApp {
             None => project,
         };
 
-        TitleBar::new().child(
+        let title_bar = TitleBar::new().on_close_window(cx.listener(|this, _, window, cx| {
+            this.request_action(ActionAfterSave::Quit, window, cx);
+        }));
+        title_bar.child(
             h_flex()
                 .w_full()
                 .h_full()
@@ -1620,10 +1966,11 @@ impl IdeApp {
                 .child(
                     div()
                         .h(px(26.))
-                        .w(px(180.))
+                        .w(px(216.))
                         .flex_shrink_0()
                         .child(self.menu_bar.clone()),
                 )
+                .child(self.recent_button(cx))
                 .child(
                     div()
                         .flex_1()
@@ -1638,13 +1985,14 @@ impl IdeApp {
                                 .text_color(cx.theme().muted_foreground),
                         ),
                 )
+                .child(self.settings_button(cx))
                 .child(
                     Button::new("title-save")
                         .icon(IconName::Save)
                         .ghost()
                         .small()
                         .tooltip("Сохранить (Ctrl+S)")
-                        .on_click(cx.listener(|this, _, _window, cx| this.save_active(cx))),
+                        .on_click(cx.listener(|this, _, window, cx| this.save_active(window, cx))),
                 ),
         )
     }
@@ -1655,101 +2003,113 @@ impl IdeApp {
     fn editor_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let this = cx.weak_entity();
         let active = self.active;
-        let tabs =
-            self.buffers
-                .iter()
-                .map(|buffer| {
-                    let id = buffer.id;
-                    let is_active = active == Some(id);
-                    let name = buffer
-                        .path
-                        .file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| buffer.path.display().to_string());
-                    let (icon_name, icon_color) = file_icon(&buffer.path, cx);
-                    let text_color = if is_active {
-                        cx.theme().tab_active_foreground
-                    } else {
-                        cx.theme().tab_foreground
-                    };
+        let mut ordered = self.buffers.iter().collect::<Vec<_>>();
+        ordered.sort_by_key(|b| !self.tools.pinned.contains(&b.id));
+        let tabs = ordered
+            .into_iter()
+            .map(|buffer| {
+                let id = buffer.id;
+                let is_active = active == Some(id);
+                let name = buffer
+                    .path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| buffer.path.display().to_string());
+                let name = if self.tools.pinned.contains(&id) {
+                    format!("◆ {name}")
+                } else {
+                    name
+                };
+                let (icon_name, icon_color) = file_icon(&buffer.path, cx);
+                let text_color = if is_active {
+                    cx.theme().tab_active_foreground
+                } else {
+                    cx.theme().tab_foreground
+                };
 
-                    let this_click = this.clone();
-                    let this_close = this.clone();
+                let this_click = this.clone();
+                let this_close = this.clone();
 
-                    let mut tab = div()
-                        .id(("buffer-tab", id))
-                        .relative()
-                        .h_full()
-                        .min_w(px(120.))
-                        .max_w(px(220.))
-                        .px_3()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .cursor_pointer()
-                        .border_r_1()
-                        .border_color(cx.theme().border)
-                        .on_click(move |_, window, cx| {
-                            this_click
-                                .update(cx, |this, cx| this.activate_buffer(id, window, cx))
-                                .ok();
-                        })
-                        .child(
-                            Icon::new(icon_name)
-                                .with_size(px(13.))
-                                .text_color(icon_color),
+                let mut tab = div()
+                    .id(("buffer-tab", id))
+                    .relative()
+                    .h_full()
+                    .min_w(px(120.))
+                    .max_w(px(220.))
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .cursor_pointer()
+                    .border_r_1()
+                    .border_color(cx.theme().border)
+                    .on_click(move |_, window, cx| {
+                        this_click
+                            .update(cx, |this, cx| {
+                                this.navigation += 1;
+                                this.activate_buffer(id, window, cx)
+                            })
+                            .ok();
+                    })
+                    .child(
+                        Icon::new(icon_name)
+                            .with_size(px(13.))
+                            .text_color(icon_color),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(Label::new(name).text_sm().truncate().text_color(text_color)),
+                    )
+                    .when(buffer.dirty, |tab| {
+                        tab.child(
+                            div()
+                                .w(px(6.))
+                                .h(px(6.))
+                                .rounded_full()
+                                .bg(cx.theme().yellow),
                         )
-                        .child(
-                            div().flex_1().min_w(px(0.)).child(
-                                Label::new(name).text_sm().truncate().text_color(text_color),
+                    })
+                    .child(
+                        div()
+                            .id(("buffer-close", id))
+                            .p(px(2.))
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(cx.theme().secondary_hover))
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                this_close
+                                    .update(cx, |this, cx| {
+                                        this.request_action(ActionAfterSave::Close(id), window, cx)
+                                    })
+                                    .ok();
+                            })
+                            .child(
+                                Icon::new(IconName::Close)
+                                    .with_size(px(11.))
+                                    .text_color(cx.theme().muted_foreground),
                             ),
-                        )
-                        .when(buffer.dirty, |tab| {
-                            tab.child(
-                                div()
-                                    .w(px(6.))
-                                    .h(px(6.))
-                                    .rounded_full()
-                                    .bg(cx.theme().yellow),
-                            )
-                        })
-                        .child(
-                            div()
-                                .id(("buffer-close", id))
-                                .p(px(2.))
-                                .rounded_sm()
-                                .cursor_pointer()
-                                .hover(|style| style.bg(cx.theme().secondary_hover))
-                                .on_click(move |_, window, cx| {
-                                    cx.stop_propagation();
-                                    this_close
-                                        .update(cx, |this, cx| this.close_buffer(id, window, cx))
-                                        .ok();
-                                })
-                                .child(
-                                    Icon::new(IconName::Close)
-                                        .with_size(px(11.))
-                                        .text_color(cx.theme().muted_foreground),
-                                ),
-                        );
+                    );
 
-                    if is_active {
-                        tab = tab.bg(cx.theme().tab_active).child(
-                            div()
-                                .absolute()
-                                .top_0()
-                                .left_0()
-                                .w_full()
-                                .h(px(2.))
-                                .bg(cx.theme().blue),
-                        );
-                    } else {
-                        tab = tab.hover(|style| style.bg(cx.theme().tab));
-                    }
+                if is_active {
+                    tab = tab.bg(cx.theme().tab_active).child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .w_full()
+                            .h(px(2.))
+                            .bg(cx.theme().blue),
+                    );
+                } else {
+                    tab = tab.hover(|style| style.bg(cx.theme().tab));
+                }
 
-                    tab
-                })
-                .collect::<Vec<_>>();
+                tab
+            })
+            .collect::<Vec<_>>();
 
         h_flex()
             .id("tab-bar")
@@ -1793,7 +2153,11 @@ impl IdeApp {
             .iter()
             .enumerate()
             .map(|(index, found)| {
-                let (icon_name, icon_color) = file_icon(Path::new(&found.path), cx);
+                let (icon_name, icon_color) = if open.choices.is_some() {
+                    (IconName::ChevronRight, theme.blue)
+                } else {
+                    file_icon(Path::new(&found.path), cx)
+                };
                 let spans: Vec<AnyElement> = path_runs(&found.path, &found.positions)
                     .into_iter()
                     .map(|(text, matched, is_name)| {
@@ -1837,8 +2201,10 @@ impl IdeApp {
             })
             .collect();
 
-        let message = if self.index_building {
+        let message = if open.choices.is_none() && self.index_building && self.index.is_none() {
             Some("Индексирую файлы…")
+        } else if open.filtering {
+            Some("Поиск…")
         } else if results.is_empty() {
             Some("Ничего не найдено")
         } else {
@@ -1910,7 +2276,14 @@ impl IdeApp {
                     .border_color(theme.border)
                     .text_color(theme.muted_foreground)
                     .child(Label::new("↑↓ — выбор").text_xs())
-                    .child(Label::new("Enter — открыть").text_xs())
+                    .child(
+                        Label::new(if open.choices.is_some() {
+                            "Enter — выбрать"
+                        } else {
+                            "Enter — открыть"
+                        })
+                        .text_xs(),
+                    )
                     .child(Label::new("Esc — закрыть").text_xs()),
             )
             .into_any_element()
@@ -2174,6 +2547,18 @@ impl IdeApp {
             )
             .child(div().flex_1())
             .child(
+                Button::new("switch-terminal")
+                    .small()
+                    .ghost()
+                    .label(if self.tools.task_active {
+                        "Оболочка"
+                    } else {
+                        "Задача"
+                    })
+                    .disabled(!self.tools.task_active && self.tools.other_terminal.is_none())
+                    .on_click(cx.listener(|a, _, w, c| a.swap_terminal(w, c))),
+            )
+            .child(
                 Button::new("terminal-clear")
                     .icon(IconName::Eraser)
                     .ghost()
@@ -2218,12 +2603,8 @@ impl IdeApp {
 
         v_flex()
             .id("terminal-panel")
-            .h(px(PANEL_HEIGHT))
-            .w_full()
-            .flex_shrink_0()
+            .size_full()
             .bg(cx.theme().background)
-            .border_t_1()
-            .border_color(cx.theme().border)
             .child(header)
             .child(body)
     }
@@ -2232,6 +2613,7 @@ impl IdeApp {
         let tree = self.tree.clone();
         let this = cx.weak_entity();
 
+        let labels = self.changes.labels.clone();
         let tree_view = Tree::new(&tree, move |ix, entry, _selected, _window, cx| {
             let id = entry.item().id.clone();
             let label = entry.item().label.clone();
@@ -2260,12 +2642,24 @@ impl IdeApp {
                     } else {
                         IconName::Folder
                     },
-                    cx.theme().yellow,
+                    rgb(0xced0d6).into(),
                 ),
                 Some(path) => file_icon(path, cx),
                 None => (IconName::File, cx.theme().muted_foreground),
             };
 
+            let badge = path.as_ref().and_then(|p| labels.get(p)).map(|s| {
+                div()
+                    .text_xs()
+                    .text_color(if s.contains('D') {
+                        cx.theme().red
+                    } else if s.contains('M') {
+                        cx.theme().yellow
+                    } else {
+                        cx.theme().green
+                    })
+                    .child(s.clone())
+            });
             let this = this.clone();
             ListItem::new(ix)
                 .h(px(24.))
@@ -2289,7 +2683,8 @@ impl IdeApp {
                                 .flex_1()
                                 .min_w(px(0.))
                                 .child(Label::new(label).truncate()),
-                        ),
+                        )
+                        .children(badge),
                 )
                 .on_click(move |event, window, cx| {
                     let Some((is_dir, path)) = workspace::parse_entry_id(&id) else {
@@ -2304,6 +2699,11 @@ impl IdeApp {
                 })
         });
 
+        let view = cx.weak_entity();
+        let root = self.root.clone().unwrap_or_default();
+        let tree_view = tree_view.context_menu(move |_, entry, menu, _, _| {
+            Self::file_menu(view.clone(), menu, &entry.item().id, &root)
+        });
         let mut sidebar = v_flex().w_full().h_full().bg(cx.theme().sidebar).child(
             h_flex()
                 .h(px(38.))
@@ -2319,6 +2719,14 @@ impl IdeApp {
                         .text_color(cx.theme().muted_foreground),
                 )
                 .child(div().flex_1())
+                .child(
+                    Button::new("refresh-files")
+                        .label("↻")
+                        .small()
+                        .ghost()
+                        .tooltip("Обновить дерево и индекс")
+                        .on_click(cx.listener(|this, _, _, cx| this.refresh_files(cx))),
+                )
                 .child(
                     Button::new("sidebar-open-folder")
                         .icon(IconName::FolderOpen)
@@ -2350,7 +2758,7 @@ impl IdeApp {
         let search_active = self.sidebar_visible && self.sidebar_view == SidebarView::Search;
 
         v_flex()
-            .w(px(44.))
+            .w(px(panels::ACTIVITY_WIDTH))
             .h_full()
             .flex_shrink_0()
             .items_center()
@@ -2368,12 +2776,80 @@ impl IdeApp {
                     })),
             )
             .child(
+                self.activity_item(
+                    IconName::Code,
+                    self.sidebar_visible && self.sidebar_view == SidebarView::Debug,
+                    cx,
+                )
+                .id("activity-debug")
+                .tooltip(|w, c| Tooltip::new("Отладка · F5").build(w, c))
+                .on_click(
+                    cx.listener(|a, _, w, c| a.toggle_sidebar_view(SidebarView::Debug, w, c)),
+                ),
+            )
+            .child(
+                self.activity_item(
+                    IconName::FileCog,
+                    self.sidebar_visible && self.sidebar_view == SidebarView::Database,
+                    cx,
+                )
+                .id("activity-db")
+                .tooltip(|w, c| Tooltip::new("База данных · SQLite").build(w, c))
+                .on_click(
+                    cx.listener(|a, _, w, c| a.toggle_sidebar_view(SidebarView::Database, w, c)),
+                ),
+            )
+            .child(
                 self.activity_item(IconName::Search, search_active, cx)
                     .id("activity-search")
                     .tooltip(|window, cx| Tooltip::new("Поиск (Ctrl+Shift+F)").build(window, cx))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.toggle_sidebar_view(SidebarView::Search, window, cx)
                     })),
+            )
+            .child(
+                self.activity_item(
+                    IconName::FileCode,
+                    self.sidebar_visible && self.sidebar_view == SidebarView::Changes,
+                    cx,
+                )
+                .id("activity-changes")
+                .tooltip(|w, c| Tooltip::new("Git и проверка правок (Ctrl+Shift+G)").build(w, c))
+                .on_click(
+                    cx.listener(|this, _, w, c| {
+                        this.toggle_sidebar_view(SidebarView::Changes, w, c)
+                    }),
+                ),
+            )
+            .child(
+                self.activity_item(
+                    IconName::TriangleAlert,
+                    self.sidebar_visible && self.sidebar_view == SidebarView::Problems,
+                    cx,
+                )
+                .id("activity-problems")
+                .tooltip(|window, cx| Tooltip::new("Проблемы (Ctrl+Shift+M)").build(window, cx))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.toggle_sidebar_view(SidebarView::Problems, window, cx)
+                })),
+            )
+            .child(
+                self.activity_item(
+                    IconName::ListTree,
+                    self.sidebar_visible && self.sidebar_view == SidebarView::References,
+                    cx,
+                )
+                .id("activity-references")
+                .tooltip(|window, cx| Tooltip::new("Использования (Shift+F12)").build(window, cx))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.toggle_sidebar_view(SidebarView::References, window, cx)
+                })),
+            )
+            .child(
+                self.activity_item(IconName::Bot, self.oc_visible(), cx)
+                    .id("activity-opencode")
+                    .tooltip(|window, cx| Tooltip::new("OpenCode (Ctrl+L)").build(window, cx))
+                    .on_click(cx.listener(|this, _, window, cx| this.oc_toggle(window, cx))),
             )
             .child(
                 self.activity_item(IconName::Terminal, self.terminal_visible, cx)
@@ -2423,22 +2899,18 @@ impl IdeApp {
 
     /// The fixed-width container between the activity bar and the editor.
     fn view_container(&self, cx: &mut Context<Self>) -> AnyElement {
-        let width = match self.sidebar_view {
-            SidebarView::Files => 300.,
-            SidebarView::Search => 360.,
-        };
         let content: AnyElement = match self.sidebar_view {
             SidebarView::Files => self.sidebar(cx).into_any_element(),
+            SidebarView::Database => self.db_tables(cx),
+            SidebarView::Debug => self.debug_panel(cx),
+            SidebarView::Changes => self.changes_panel(cx),
             SidebarView::Search => self.project_search_panel(cx),
+            SidebarView::Problems | SidebarView::References => self.results_panel(cx),
         };
 
         div()
-            .w(px(width))
-            .h_full()
-            .flex_shrink_0()
+            .size_full()
             .bg(cx.theme().sidebar)
-            .border_r_1()
-            .border_color(cx.theme().border)
             .child(content)
             .into_any_element()
     }
@@ -2482,13 +2954,20 @@ impl IdeApp {
 }
 
 impl Render for IdeApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.reap_dead_clients(cx);
-        self.sync_diagnostics(cx);
-
-        let terminal: Option<AnyElement> = self
-            .terminal_visible
-            .then(|| self.terminal_panel(cx).into_any_element());
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let layout = self.panel_layout(window);
+        let terminal = self.terminal_visible.then(|| {
+            if let Some(term) = &self.terminal
+                && term.read(cx).panel_height != layout.terminal
+            {
+                term.update(cx, |term, cx| {
+                    term.panel_height = layout.terminal;
+                    cx.notify();
+                });
+            }
+            let content = self.terminal_panel(cx).into_any_element();
+            self.resizable_panel(panels::Panel::Terminal, layout, content, cx)
+        });
 
         let quick_open: Option<AnyElement> = self.quick_open.is_some().then(|| {
             div()
@@ -2513,7 +2992,12 @@ impl Render for IdeApp {
                 .and_then(|id| self.buffers.iter().find(|buffer| buffer.id == id))
                 .map(|buffer| buffer.editor.clone());
 
-            let pane: AnyElement = if let Some(editor) = active_editor {
+            let db = self.sidebar_visible && self.sidebar_view == SidebarView::Database;
+            let pane: AnyElement = if db {
+                self.db_grid(cx)
+            } else if let Some(preview) = self.preview_panel(cx) {
+                preview
+            } else if let Some(editor) = active_editor {
                 div()
                     .flex_1()
                     .min_h(px(0.))
@@ -2536,7 +3020,8 @@ impl Render for IdeApp {
 
             let mut main = h_flex().flex_1().min_h(px(0.)).child(self.activity_bar(cx));
             if self.sidebar_visible {
-                main = main.child(self.view_container(cx));
+                let sidebar = self.view_container(cx);
+                main = main.child(self.resizable_panel(self.left_panel(), layout, sidebar, cx));
             }
             main.child(
                 v_flex()
@@ -2544,7 +3029,12 @@ impl Render for IdeApp {
                     .min_w(px(0.))
                     .h_full()
                     .child(self.editor_tabs(cx))
-                    .child(pane),
+                    .children(if db { None } else { self.breadcrumb(cx) })
+                    .child(if db { pane } else { self.with_split(pane, cx) }),
+            )
+            .children(
+                self.oc_panel(layout.chat, cx)
+                    .map(|chat| self.resizable_panel(panels::Panel::Chat, layout, chat, cx)),
             )
             .into_any_element()
         } else {
@@ -2567,6 +3057,41 @@ impl Render for IdeApp {
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
+            .on_action(cx.listener(|a, _: &DebugStart, w, c| a.debug_command("continue", w, c)))
+            .on_action(cx.listener(|a, _: &DebugStop, w, c| a.debug_command("stop", w, c)))
+            .on_action(cx.listener(|a, _: &DebugNext, w, c| a.debug_command("next", w, c)))
+            .on_action(cx.listener(|a, _: &DebugIn, w, c| a.debug_command("stepIn", w, c)))
+            .on_action(cx.listener(|a, _: &DebugOut, w, c| a.debug_command("stepOut", w, c)))
+            .on_action(cx.listener(|a, _: &TogglePoint, _, c| a.toggle_point(c)))
+            .on_action(cx.listener(|a, _: &InlineEdit, w, c| a.inline_prompt(w, c)))
+            .on_action(cx.listener(|a, _: &ProjectSymbols, w, c| a.workspace_symbols(w, c)))
+            .on_action(cx.listener(|a, _: &CommentLines, w, c| a.lines(0, w, c)))
+            .on_action(cx.listener(|a, _: &LineUp, w, c| a.lines(-1, w, c)))
+            .on_action(cx.listener(|a, _: &LineDown, w, c| a.lines(1, w, c)))
+            .on_action(cx.listener(|a, _: &Palette, w, c| a.palette(w, c)))
+            .on_action(cx.listener(|a, _: &SplitPane, w, c| a.split(w, c)))
+            .on_action(cx.listener(|a, _: &SourceControl, w, c| {
+                a.toggle_sidebar_view(SidebarView::Changes, w, c)
+            }))
+            .on_action(cx.listener(|a, _: &NextMatch, w, c| a.next_match(w, c)))
+            .on_action(cx.listener(|a, _: &Outline, w, c| a.outline(w, c)))
+            .on_action(cx.listener(|a, _: &GoLine, w, c| a.ask_text(commands::Prompt::Line, w, c)))
+            .on_action(cx.listener(|a, _: &BackJump, w, c| a.travel(false, w, c)))
+            .on_action(cx.listener(|a, _: &ForwardJump, w, c| a.travel(true, w, c)))
+            .on_action(cx.listener(|a, _: &RunTests, w, c| a.tests(w, c)))
+            .on_action(
+                cx.listener(|a, _: &ReplaceProject, w, c| a.ask_text(commands::Prompt::Find, w, c)),
+            )
+            .on_action(
+                cx.listener(|this, _: &ToggleOpenCode, window, cx| this.oc_toggle(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &OpenCodeSelection, window, cx| {
+                this.oc_attach(None, false, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &OpenCodeEdit, window, cx| {
+                this.oc_attach(None, true, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &NewOpenCode, window, cx| this.oc_new(window, cx)))
             .on_action(cx.listener(|this, _: &OpenProject, window, cx| {
                 this.pick_folder(window, cx);
             }))
@@ -2576,8 +3101,34 @@ impl Render for IdeApp {
             .on_action(cx.listener(|this, _: &ProjectSearch, window, cx| {
                 this.show_project_search(window, cx);
             }))
-            .on_action(cx.listener(|this, _: &SaveFile, _window, cx| {
-                this.save_active(cx);
+            .on_action(cx.listener(|this, _: &ShowProblems, _, cx| this.show_problems(cx)))
+            .on_action(
+                cx.listener(|this, _: &NextProblem, window, cx| {
+                    this.next_problem(false, window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &PrevProblem, window, cx| {
+                    this.next_problem(true, window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &RenameSymbol, window, cx| this.rename_dialog(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &FindReferences, window, cx| {
+                this.run_command(intelligence::Command::References, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &FormatFile, window, cx| {
+                this.run_command(intelligence::Command::Format, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SaveAll, window, cx| {
+                this.request_action(ActionAfterSave::SaveAll, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &RenameFile, window, cx| {
+                this.rename_selected(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SaveFile, window, cx| {
+                this.save_active(window, cx);
             }))
             .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
                 this.close_active(window, cx);
@@ -2598,13 +3149,20 @@ impl Render for IdeApp {
             .child(content)
             .children(terminal)
             .children(quick_open)
-            .child(StatusBar::new().left(Label::new(self.status.clone())))
+            .child(StatusBar::new().left(Label::new(
+                if self.changes.branch.is_empty() || self.changes.branch == "Git недоступен"
+                {
+                    self.status.clone()
+                } else {
+                    format!("⑂  {}    ·    {}", self.changes.branch, self.status)
+                },
+            )))
     }
 }
 
 /// `(root, optional file)` from the command line.
 ///
-/// With no arguments the welcome screen is shown instead of guessing a project.
+/// When omitted, the caller checks the session before showing the welcome screen.
 fn initial_target() -> (Option<PathBuf>, Option<PathBuf>) {
     let mut args = std::env::args().skip(1);
     let Some(first) = args.next().map(PathBuf::from) else {
@@ -2713,7 +3271,17 @@ fn target_path(map: &Option<workspace::WslPathMap>, uri: &lsp_types::Uri) -> Opt
     {
         return Some(path);
     }
-    url::Url::parse(value).ok()?.to_file_path().ok()
+    let url = url::Url::parse(value).ok()?;
+    if let Some(map) = map
+        && url.scheme() == "file"
+        && url.host_str().is_none()
+    {
+        let path = percent_encoding::percent_decode_str(url.path())
+            .decode_utf8()
+            .ok()?;
+        return Some(map.windows_path(&path));
+    }
+    url.to_file_path().ok()
 }
 
 /// Build the smallest ranged change between two snapshots of the document.
@@ -2907,20 +3475,6 @@ fn highlight_runs(
     runs
 }
 
-/// LSP range for a 1-based line and character column, converting the column to
-/// UTF-16 code units as the protocol requires.
-fn hit_range(path: &Path, line: u32, column: u32) -> Option<lsp_types::Range> {
-    let text = fs::read_to_string(path).ok()?;
-    let line_text = text.lines().nth(line.saturating_sub(1) as usize)?;
-    let units: usize = line_text
-        .chars()
-        .take(column.saturating_sub(1) as usize)
-        .map(|ch| ch.len_utf16())
-        .sum();
-    let position = lsp_types::Position::new(line.saturating_sub(1), units as u32);
-    Some(lsp_types::Range::new(position, position))
-}
-
 fn ai_enabled() -> bool {
     ["IDE_AI_MODEL", "IDE_AI_BASE_URL", "IDE_AI_API_KEY"]
         .iter()
@@ -2984,7 +3538,7 @@ mod tests {
     use corvus_core::project_search::Hit;
     use std::{fs, path::PathBuf};
 
-    fn temp_dir(tag: &str) -> PathBuf {
+    pub(super) fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "corvus-save-{tag}-{}-{}",
             std::process::id(),
