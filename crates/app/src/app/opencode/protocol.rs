@@ -199,6 +199,13 @@ impl Client {
             );
         }
     }
+    pub(super) fn restore_usage(&mut self, session: &str, usage: (u64, u64)) -> bool {
+        if self.session != session || self.usage.is_some() || self.busy == Some(Pending::Load) {
+            return false;
+        }
+        self.usage = Some(usage);
+        true
+    }
     pub fn ready(&self) -> bool {
         self.connected && !self.session.is_empty() && self.busy.is_none()
     }
@@ -694,6 +701,21 @@ mod tests {
         ));
         assert!(client.activity.plan_summary().is_empty());
     }
+    #[test]
+    fn saved_usage_never_replaces_live_usage_or_crosses_sessions() {
+        let (mut client, _rx) = session();
+        assert!(client.restore_usage("a", (100, 8000)));
+        client.receive(update(
+            "a",
+            json!({"sessionUpdate":"usage_update","used":200,"size":8000}),
+        ));
+        assert!(!client.restore_usage("a", (100, 8000)));
+        assert_eq!(client.usage, Some((200, 8000)));
+        client.open(Some("b".into()));
+        assert!(!client.restore_usage("a", (100, 8000)));
+        assert_eq!(client.usage, None);
+    }
+
     #[test]
     fn context_is_scoped_to_active_session_and_includes_replayed_files() {
         let (mut client, _rx) = session();

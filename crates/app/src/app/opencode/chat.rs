@@ -65,6 +65,22 @@ fn percentage(usage: Option<(u64, u64)>) -> Option<f32> {
     (size > 0).then(|| (used as f32 / size as f32).min(1.))
 }
 
+fn context_caption(usage: Option<(u64, u64)>) -> String {
+    let Some((used, _)) = usage else {
+        return "Контекст".into();
+    };
+    let tokens = if used < 1000 {
+        used.to_string()
+    } else {
+        let thousands = format!("{:.1}", used as f64 / 1000.);
+        format!("{}k", thousands.trim_end_matches(".0"))
+    };
+    match percentage(usage) {
+        Some(ratio) => format!("{tokens} ({:.0}%)", ratio * 100.),
+        None => format!("{tokens} (—%)"),
+    }
+}
+
 fn working_icon() -> Spinner {
     Spinner::new()
         .icon(IconName::LoaderCircle)
@@ -220,27 +236,9 @@ impl IdeApp {
                 }
                 menu
             });
-        let ratio = percentage(client.usage);
-        let caption = match ratio {
-            Some(r) => format!("◉ {:.0}%", r * 100.),
-            None => "Контекст".into(),
-        };
         let mut row = h_flex()
             .flex_wrap()
             .min_w(px(0.))
-            .child(
-                Button::new("oc-context")
-                    .xsmall()
-                    .ghost()
-                    .label(caption)
-                    .tooltip("Контекст: использование токенов и вложения")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(p) = &mut this.opencode {
-                            p.show_context = !p.show_context;
-                            cx.notify();
-                        }
-                    })),
-            )
             .child(
                 Button::new("oc-find")
                     .xsmall()
@@ -267,6 +265,21 @@ impl IdeApp {
         }
 
         row.into_any_element()
+    }
+
+    pub(super) fn context_button(&self, p: &Panel, cx: &mut Context<Self>) -> AnyElement {
+        Button::new("oc-context")
+            .xsmall()
+            .ghost()
+            .label(context_caption(p.client.usage))
+            .tooltip("Контекст: использование токенов и вложения")
+            .on_click(cx.listener(|this, _, _, cx| {
+                if let Some(p) = &mut this.opencode {
+                    p.show_context = !p.show_context;
+                    cx.notify();
+                }
+            }))
+            .into_any_element()
     }
 
     pub(super) fn context_panel(&self, p: &Panel, cx: &mut Context<Self>) -> AnyElement {
@@ -833,7 +846,7 @@ impl IdeApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{follow_stream, neighbors, percentage, px};
+    use super::{context_caption, follow_stream, neighbors, percentage, px};
     #[test]
     fn reading_history_suspends_stream_following_even_near_the_end() {
         assert!(follow_stream(None, px(0.)));
@@ -847,6 +860,15 @@ mod tests {
         assert_eq!(neighbors(&[0, 3, 7], 0), [None, Some(3)]);
         assert_eq!(neighbors(&[], 0), [None, None]);
     }
+    #[test]
+    fn context_caption_shows_active_usage() {
+        assert_eq!(context_caption(None), "Контекст");
+        assert_eq!(context_caption(Some((420, 0))), "420 (—%)");
+        assert_eq!(context_caption(Some((800, 8000))), "800 (10%)");
+        assert_eq!(context_caption(Some((12_500, 50_000))), "12.5k (25%)");
+        assert_eq!(context_caption(Some((32_000, 32_000))), "32k (100%)");
+    }
+
     #[test]
     fn usage_handles_unknown_limits_and_overflow() {
         assert_eq!(percentage(None), None);

@@ -62,8 +62,18 @@ pub(super) struct Panel {
     _subscription: Subscription,
     _reader: Option<Task<()>>,
     _child_status: Task<()>,
+    usage_reader: Option<Task<()>>,
     suggestions: Vec<String>,
     search: Option<Task<()>>,
+}
+
+fn saved_usage(root: &Path, session: &str) -> Option<(u64, u64)> {
+    let output = super::debugger::python(root, include_str!("opencode/session_usage.py"))
+        .ok()?
+        .arg(session)
+        .output()
+        .ok()?;
+    serde_json::from_slice(&output.stdout).ok()
 }
 
 pub(super) fn sensitive(path: &Path) -> bool {
@@ -273,7 +283,8 @@ impl IdeApp {
                             };
                             let completed = panel.client.completed;
                             let old_len = panel.client.messages.len();
-                            let follow = panel.client.busy == Some(Pending::Load)
+                            let loading = panel.client.busy == Some(Pending::Load);
+                            let follow = loading
                                 || chat::follow_stream(
                                     panel.selected,
                                     panel.scroll.max_offset().y + panel.scroll.offset().y,
@@ -307,6 +318,27 @@ impl IdeApp {
                                     }
                                     Err(err) => panel.client.disconnect(err),
                                 }
+                            }
+                            if loading
+                                && panel.client.ready()
+                                && panel.client.usage.is_none()
+                                && let Some(root) = this.root.clone()
+                            {
+                                let session = panel.client.session.clone();
+                                panel.usage_reader = Some(cx.spawn(async move |view, cx| {
+                                    let id = session.clone();
+                                    let usage =
+                                        smol::unblock(move || saved_usage(&root, &id)).await;
+                                    if let Some(usage) = usage {
+                                        let _ = view.update(cx, |this, cx| {
+                                            if let Some(panel) = &mut this.opencode
+                                                && panel.client.restore_usage(&session, usage)
+                                            {
+                                                cx.notify();
+                                            }
+                                        });
+                                    }
+                                }));
                             }
                             panel.composer.tabs.sync(&panel.client);
                             if !panel.client.permissions.is_empty() {
@@ -361,6 +393,7 @@ impl IdeApp {
             show_tools: false,
             _reader: reader,
             _child_status: subagents::watch_status(cx),
+            usage_reader: None,
             _subscription: subscription,
             suggestions: vec![],
             search: None,
@@ -820,6 +853,7 @@ impl IdeApp {
             "mode" => 2,
             _ => 3,
         });
+        let mut context = Some(self.context_button(panel, cx));
         for (i, choice) in choices {
             let view = cx.weak_entity();
             let key = choice.id.clone();
@@ -867,11 +901,19 @@ impl IdeApp {
                     }
                     menu
                 });
-            row = row
-                .child(div().w(px(1.)).h(px(15.)).bg(rgb(cli::BORDER)))
-                .child(button);
+            row = row.child(div().w(px(1.)).h(px(15.)).bg(rgb(cli::BORDER)));
+            row = if choice.id == "mode" {
+                row.child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .child(button)
+                        .children(context.take()),
+                )
+            } else {
+                row.child(button)
+            };
         }
-        row.into_any_element()
+        row.children(context).into_any_element()
     }
 
     fn chat_viewport(
@@ -1354,6 +1396,43 @@ impl IdeApp {
 mod tests {
     use super::{Client, compact, mention, sensitive, transport};
     use std::{path::Path, time::Duration};
+    #[test]
+    fn history_uses_last_step_and_cached_model_limit() {
+        let root = tempfile::tempdir().unwrap();
+        let fixture = r#"
+import sqlite3, json, base64, gzip
+db = sqlite3.connect(":memory:")
+db.executescript("""
+    CREATE TABLE session_v2(id, model);
+    CREATE TABLE session_message(session_id, type, seq, data);
+    CREATE TABLE kv(key, value, time_updated);
+    INSERT INTO session_v2 VALUES ('a', NULL);
+    INSERT INTO session_message VALUES ('a','assistant',1,'{"tokens":{"input":9999}}');
+    INSERT INTO session_message VALUES ('a','assistant',2,
+      '{"model":{"providerID":"p","id":"m"},"tokens":{"input":100,"output":20,"reasoning":3,"cache":{"read":40,"write":5}}}');
+""")
+assert session_usage(db, "missing") is None
+assert session_usage(db, "a") == (168, 0)
+catalog = [{"info":{"id":"p"},"models":[{"id":"m","limit":{"context":8000}}]}]
+base = base64.b64encode(gzip.compress(json.dumps(catalog).encode())).decode()
+db.execute("INSERT INTO kv VALUES ('models-dev:v7:catalog', ?, 1)", (json.dumps({"base":base}),))
+assert session_usage(db, "a") == (168, 8000)
+"#;
+        let script = format!(
+            "__name__ = 'test'\n{}\n{fixture}",
+            include_str!("opencode/session_usage.py")
+        );
+        let output = super::super::debugger::python(root.path(), &script)
+            .unwrap()
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
     #[test]
     fn compact_history_pages_and_jumps_count_only_visible_rows() {
         use super::{ChatMode, HistoryRows, Role, protocol::Message};

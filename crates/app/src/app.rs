@@ -968,7 +968,7 @@ impl IdeApp {
         cx.notify();
     }
 
-    /// Activity-bar click: collapse the container when the requested view is
+    /// Sidebar toggle: collapse the container when the requested view is
     /// already showing, otherwise show it (or switch the container to it).
     fn toggle_sidebar_view(
         &mut self,
@@ -1985,6 +1985,21 @@ impl IdeApp {
                                 .text_color(cx.theme().muted_foreground),
                         ),
                 )
+                .when(self.root.is_some(), |bar| {
+                    bar.child(
+                        Button::new("title-search")
+                            .icon(IconName::Search)
+                            .ghost()
+                            .small()
+                            .selected(
+                                self.sidebar_visible && self.sidebar_view == SidebarView::Search,
+                            )
+                            .tooltip("Поиск по проекту (Ctrl+Shift+F)")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_sidebar_view(SidebarView::Search, window, cx)
+                            })),
+                    )
+                })
                 .child(self.settings_button(cx))
                 .child(
                     Button::new("title-save")
@@ -2755,7 +2770,6 @@ impl IdeApp {
     /// The narrow icon strip left of the view container, VS Code style.
     fn activity_bar(&self, cx: &mut Context<Self>) -> AnyElement {
         let files_active = self.sidebar_visible && self.sidebar_view == SidebarView::Files;
-        let search_active = self.sidebar_visible && self.sidebar_view == SidebarView::Search;
 
         v_flex()
             .w(px(panels::ACTIVITY_WIDTH))
@@ -2777,38 +2791,6 @@ impl IdeApp {
             )
             .child(
                 self.activity_item(
-                    IconName::Code,
-                    self.sidebar_visible && self.sidebar_view == SidebarView::Debug,
-                    cx,
-                )
-                .id("activity-debug")
-                .tooltip(|w, c| Tooltip::new("Отладка · F5").build(w, c))
-                .on_click(
-                    cx.listener(|a, _, w, c| a.toggle_sidebar_view(SidebarView::Debug, w, c)),
-                ),
-            )
-            .child(
-                self.activity_item(
-                    IconName::FileCog,
-                    self.sidebar_visible && self.sidebar_view == SidebarView::Database,
-                    cx,
-                )
-                .id("activity-db")
-                .tooltip(|w, c| Tooltip::new("База данных · SQLite").build(w, c))
-                .on_click(
-                    cx.listener(|a, _, w, c| a.toggle_sidebar_view(SidebarView::Database, w, c)),
-                ),
-            )
-            .child(
-                self.activity_item(IconName::Search, search_active, cx)
-                    .id("activity-search")
-                    .tooltip(|window, cx| Tooltip::new("Поиск (Ctrl+Shift+F)").build(window, cx))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.toggle_sidebar_view(SidebarView::Search, window, cx)
-                    })),
-            )
-            .child(
-                self.activity_item(
                     IconName::FileCode,
                     self.sidebar_visible && self.sidebar_view == SidebarView::Changes,
                     cx,
@@ -2820,30 +2802,6 @@ impl IdeApp {
                         this.toggle_sidebar_view(SidebarView::Changes, w, c)
                     }),
                 ),
-            )
-            .child(
-                self.activity_item(
-                    IconName::TriangleAlert,
-                    self.sidebar_visible && self.sidebar_view == SidebarView::Problems,
-                    cx,
-                )
-                .id("activity-problems")
-                .tooltip(|window, cx| Tooltip::new("Проблемы (Ctrl+Shift+M)").build(window, cx))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.toggle_sidebar_view(SidebarView::Problems, window, cx)
-                })),
-            )
-            .child(
-                self.activity_item(
-                    IconName::ListTree,
-                    self.sidebar_visible && self.sidebar_view == SidebarView::References,
-                    cx,
-                )
-                .id("activity-references")
-                .tooltip(|window, cx| Tooltip::new("Использования (Shift+F12)").build(window, cx))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.toggle_sidebar_view(SidebarView::References, window, cx)
-                })),
             )
             .child(
                 self.activity_item(IconName::Bot, self.oc_visible(), cx)
