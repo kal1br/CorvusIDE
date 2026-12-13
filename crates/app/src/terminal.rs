@@ -74,11 +74,16 @@ impl TerminalLaunch {
         launch.label = args[0].clone();
         if let Some(map) = map {
             let path = crate::workspace::wsl_path(&map.unix_path(root).unwrap_or_default());
+            // Keep only the distro and working directory. Tasks supply their own command.
+            if let Some(exec) = launch.args.iter().position(|arg| arg == "--exec") {
+                launch.args.truncate(exec);
+            }
             launch.args.extend([
                 "--exec".into(),
                 "/usr/bin/env".into(),
                 format!("PATH={path}"),
             ]);
+            launch.args.extend(crate::portable::wsl_args());
             launch.args.extend(args)
         } else {
             launch.program = args.remove(0);
@@ -95,12 +100,15 @@ impl TerminalLaunch {
                 let unix_root = map.unix_path(root).unwrap_or_else(|| "/".to_string());
                 return Self {
                     program: "wsl.exe".to_string(),
-                    args: vec![
-                        "-d".to_string(),
-                        map.distro.clone(),
-                        "--cd".to_string(),
-                        unix_root,
-                    ],
+                    args: {
+                        let mut args =
+                            vec!["-d".into(), map.distro.clone(), "--cd".into(), unix_root];
+                        if crate::portable::dir("go").is_some() {
+                            args.push("--exec".into());
+                            args.extend(crate::portable::wsl_args());
+                        }
+                        args
+                    },
                     // `CreateProcess` rejects a UNC working directory; `wsl.exe`
                     // changes into the distribution directory itself.
                     cwd: Some(PathBuf::from(r"C:\")),

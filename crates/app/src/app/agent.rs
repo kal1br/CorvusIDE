@@ -8,7 +8,12 @@ pub(super) fn command(root: &Path, program: &str) -> Result<std::process::Comman
             program,
         )
     } else {
-        let mut cmd = std::process::Command::new(program);
+        let executable = match program {
+            "python" | "python3" => crate::portable::dir("python").map(|d| d.join("python.exe")),
+            _ => None,
+        };
+        let mut cmd =
+            std::process::Command::new(executable.as_deref().unwrap_or_else(|| Path::new(program)));
         cmd.current_dir(root);
         cmd
     };

@@ -450,6 +450,14 @@ pub fn wsl_server(map: &WslPathMap, unix_root: &str, language: Language) -> Opti
         _ => return None,
     };
 
+    if crate::portable::dir(name).is_some() {
+        let mut command = wsl_command(map, unix_root, name);
+        command.args(args);
+        return Some(WslServer {
+            command,
+            label: format!("{name} (WSL)"),
+        });
+    }
     let home = unix_home(unix_root);
     let server = candidate_paths(language, home.as_deref())
         .into_iter()
@@ -466,16 +474,18 @@ pub fn wsl_server(map: &WslPathMap, unix_root: &str, language: Language) -> Opti
 pub fn wsl_command(map: &WslPathMap, unix_root: &str, server: &str) -> std::process::Command {
     let path = wsl_path(unix_root);
     let mut command = std::process::Command::new("wsl.exe");
-    command.args([
-        "-d",
-        &map.distro,
-        "--cd",
-        unix_root,
-        "--exec",
-        "/usr/bin/env",
-        &format!("PATH={path}"),
-        server,
-    ]);
+    command
+        .args([
+            "-d",
+            &map.distro,
+            "--cd",
+            unix_root,
+            "--exec",
+            "/usr/bin/env",
+            &format!("PATH={path}"),
+        ])
+        .args(crate::portable::wsl_args())
+        .arg(server);
     command.current_dir("C:\\");
     command
 }

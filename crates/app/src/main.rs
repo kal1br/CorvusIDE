@@ -9,6 +9,7 @@ mod app;
 mod languages;
 mod laravel;
 mod palette;
+mod portable;
 mod providers;
 mod terminal;
 mod workspace;
@@ -20,6 +21,33 @@ use gpui_kit::*;
 
 fn main() {
     app::install_panic_log();
+    #[cfg(windows)]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--install-tools")
+    {
+        if let Err(error) = portable::start(true) {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    #[cfg(windows)]
+    if let Err(error) = portable::start(false) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW};
+        let msg: Vec<u16> = format!("Не удалось установить компоненты CorvusIDE.\n{error}\0")
+            .encode_utf16()
+            .collect();
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                msg.as_ptr(),
+                std::ptr::null(),
+                MB_ICONERROR,
+            );
+        }
+        return;
+    }
     gpui_kit::application()
         .with_assets(AllAssets)
         .run(move |cx| {

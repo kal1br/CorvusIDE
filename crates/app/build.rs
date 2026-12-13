@@ -4,6 +4,15 @@
 //! window class, so this also becomes the title-bar/taskbar icon.
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=CORVUS_TOOLS_MANIFEST");
+    let manifest = match std::env::var("CORVUS_TOOLS_MANIFEST") {
+        Ok(path) => {
+            println!("cargo:rerun-if-changed={path}");
+            std::fs::read_to_string(path).expect("portable tool manifest")
+        }
+        Err(_) => "[]".into(),
+    };
+    println!("cargo:rustc-env=CORVUS_BUNDLE={manifest}");
     println!("cargo:rerun-if-changed=resources/windows/app.rc");
     println!("cargo:rerun-if-changed=resources/windows/app.ico");
 

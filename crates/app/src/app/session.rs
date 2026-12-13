@@ -256,6 +256,37 @@ impl IdeApp {
             .detach();
     }
 
+    fn update_component(&mut self, name: String, cx: &mut Context<Self>) {
+        let selection = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(format!("Установить доверенный пакет {name}.corvus").into()),
+        });
+        cx.spawn(async move |view, cx| {
+            let Ok(Ok(Some(paths))) = selection.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = view.update(cx, |this, cx| {
+                this.status = format!("Установка {name}…");
+                cx.notify();
+            });
+            let tool = name.clone();
+            let result = smol::unblock(move || crate::portable::update(&tool, &path)).await;
+            let _ = view.update(cx, |this, cx| {
+                this.status = match result {
+                    Ok(version) => format!("{name} {version} установлен. Перезапустите CorvusIDE"),
+                    Err(error) => format!("Ошибка установки {name}: {error}"),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn settings_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let view = cx.weak_entity();
         let prefs = Preferences {
@@ -266,7 +297,35 @@ impl IdeApp {
             .small()
             .ghost()
             .label("Настройки")
-            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, window, cx| {
+                let owner = view.clone();
+                menu = menu
+                    .submenu(
+                        "Компоненты",
+                        window,
+                        cx,
+                        move |mut tools, _, _| {
+                            let components = crate::portable::components();
+                            if components.is_empty() {
+                                return tools.label("Используются системные инструменты");
+                            }
+                            tools = tools.label("Установлены · Windows / WSL").separator();
+                            for component in components {
+                                let owner = owner.clone();
+                                let name = component.name.clone();
+                                let label = format!("{} {} · Обновить…", name, component.version);
+                                tools = tools.item(PopupMenuItem::new(label).on_click(
+                                    move |_, _, cx| {
+                                        let _ = owner.update(cx, |this, cx| {
+                                            this.update_component(name.clone(), cx)
+                                        });
+                                    },
+                                ));
+                            }
+                            tools
+                        },
+                    )
+                    .separator();
                 for (label, enabled, toggle) in [
                     (
                         "Восстанавливать сессию",

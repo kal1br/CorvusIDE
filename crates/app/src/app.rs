@@ -470,21 +470,37 @@ impl IdeApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if workspace::is_wsl_unc(&root) && crate::portable::dir("python").is_some() {
+            self.status = "Подготовка компонентов WSL…".into();
+            cx.notify();
+        }
         self.project_request += 1;
         let request = self.project_request;
         let view = cx.weak_entity();
         window
             .spawn(cx, async move |cx| {
-                let (root, exists) = smol::unblock(move || {
+                let (root, exists, tools_error) = smol::unblock(move || {
                     let root = workspace::normalize_root(root);
                     let exists = root.is_dir();
-                    (root, exists)
+                    // Finish initial WSL extraction before the workspace agent's
+                    // five-second request timeout starts.
+                    let mut tools_error = false;
+                    if exists && crate::portable::dir("python").is_some()
+                        && workspace::is_wsl_unc(&root) {
+                        tools_error = !agent::command(&root, "/bin/true")
+                            .is_ok_and(|mut c| c.output().is_ok_and(|o| o.status.success()));
+                    }
+                    (root, exists, tools_error)
                 })
                 .await;
                 let _ = cx.update(|window, cx| {
                     let _ = view.update(cx, |this, cx| {
                         if this.project_request != request {
                             return;
+                        }
+                        if tools_error {
+                            this.status = "Не удалось подготовить компоненты WSL. Проверьте tar, flock и место на диске".into();
+                            cx.notify();
                         }
                         if exists {
                             this.request_action(
@@ -3204,7 +3220,9 @@ fn launch_client(launch: ClientLaunch) -> std::result::Result<(Arc<LspClient>, S
             Ok((Arc::new(client), label))
         }
         ClientLaunch::Local { root, language } => {
-            let Some(spec) = project::server_for(language) else {
+            let Some(spec) =
+                crate::portable::server(language).or_else(|| project::server_for(language))
+            else {
                 return Err("нет языкового сервера".to_string());
             };
             let label = spec.command.clone();

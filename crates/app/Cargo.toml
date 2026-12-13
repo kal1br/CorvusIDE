@@ -25,6 +25,9 @@ serde.workspace = true
 serde_json.workspace = true
 url.workspace = true
 tempfile = "3"
+flate2 = "1"
+tar = "0.4.46"
+sha2 = "0.10"
 smol = "2"
 similar = "2.7"
 jiff = "0.2"
@@ -38,4 +41,4 @@ embed-resource = "3"
 rustix = { version = "1", features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_UI_WindowsAndMessaging"] }

@@ -25,18 +25,23 @@ pub fn launch(root: &Path, map: Option<&WslPathMap>) -> Result<(String, Command)
             r#"export PATH="$HOME/.opencode/bin:$HOME/.local/bin:$HOME/.config/composer/vendor/bin:"#,
             r#"$HOME/.config/herd-lite/bin:$HOME/go/bin:$HOME/.local/go/bin:$PATH"; exec "$1" acp"#
         );
-        command.current_dir("C:\\").args([
-            "-d",
-            &map.distro,
-            "--cd",
-            &cwd,
-            "--exec",
-            "/bin/sh",
-            "-c",
-            script,
-            "corvus",
-            &exe,
-        ]);
+        if crate::portable::dir("opencode").is_some() {
+            command = crate::workspace::wsl_command(map, &cwd, &exe);
+            command.arg("acp");
+        } else {
+            command.current_dir("C:\\").args([
+                "-d",
+                &map.distro,
+                "--cd",
+                &cwd,
+                "--exec",
+                "/bin/sh",
+                "-c",
+                script,
+                "corvus",
+                &exe,
+            ]);
+        }
         (cwd, command)
     } else {
         let exe = if cfg!(windows) {
@@ -46,6 +51,7 @@ pub fn launch(root: &Path, map: Option<&WslPathMap>) -> Result<(String, Command)
         };
         let path = std::env::var_os("CORVUS_OPENCODE")
             .map(std::path::PathBuf::from)
+            .or_else(|| crate::portable::dir("opencode").map(|d| d.join(exe)))
             .or_else(|| {
                 std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
                     .map(|home| {
