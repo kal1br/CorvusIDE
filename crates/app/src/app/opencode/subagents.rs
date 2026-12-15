@@ -49,6 +49,11 @@ fn install_replay(current: &mut Client, mut replay: Client) {
     for (id, tool) in &mut replay.activity.tools {
         tool.expanded = current.activity.tools.get(id).is_some_and(|t| t.expanded);
     }
+    for (old, new) in current.messages.iter().zip(&mut replay.messages) {
+        if old.role == new.role {
+            new.expanded = old.expanded;
+        }
+    }
     *current = replay;
 }
 
@@ -149,7 +154,9 @@ impl Panel {
         let Some(params) = child_update(&self.client.session, frame) else {
             return false;
         };
-        let id = params["childSessionId"].as_str().unwrap();
+        let Some(id) = params["childSessionId"].as_str() else {
+            return false;
+        };
         let agent = self
             .client
             .activity
@@ -364,7 +371,7 @@ impl IdeApp {
             .gap_2()
             .py_2();
         for (i, m) in client.messages.iter().enumerate() {
-            if panel.composer.mode.shows(&m.role) {
+            if panel.composer.mode.visible(&client.messages, i) {
                 history = history.child(self.chat_row(i, m, false, cx));
             }
         }

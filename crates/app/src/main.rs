@@ -9,105 +9,47 @@ mod app;
 mod languages;
 mod laravel;
 mod palette;
-mod portable;
+
 mod providers;
 mod terminal;
 mod workspace;
 
 use gpui_kit::assets::AllAssets;
 use gpui_kit::component::TitleBar;
-use gpui_kit::component::global_state::GlobalState;
+
 use gpui_kit::*;
 
 fn main() {
     app::install_panic_log();
-    #[cfg(windows)]
-    if std::env::args_os()
-        .nth(1)
-        .is_some_and(|arg| arg == "--install-tools")
-    {
-        if let Err(error) = portable::start(true) {
-            eprintln!("{error}");
-            std::process::exit(1);
-        }
-        return;
-    }
-    #[cfg(windows)]
-    if let Err(error) = portable::start(false) {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW};
-        let msg: Vec<u16> = format!("Не удалось установить компоненты CorvusIDE.\n{error}\0")
-            .encode_utf16()
-            .collect();
-        unsafe {
-            MessageBoxW(
-                std::ptr::null_mut(),
-                msg.as_ptr(),
-                std::ptr::null(),
-                MB_ICONERROR,
-            );
-        }
-        return;
-    }
     gpui_kit::application()
         .with_assets(AllAssets)
         .run(move |cx| {
             // Must run before any component is used.
             gpui_kit::init(cx);
-            gpui_kit::component::theme::Theme::change(
-                gpui_kit::component::theme::ThemeMode::Dark,
-                None,
-                cx,
+            languages::register();
+            cx.bind_keys(
+                [
+                    "ctrl-alt-1",
+                    "ctrl-alt-2",
+                    "ctrl-alt-3",
+                    "ctrl-alt-4",
+                    "ctrl-alt-5",
+                    "ctrl-alt-6",
+                    "ctrl-alt-7",
+                    "ctrl-alt-8",
+                    "ctrl-alt-9",
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(i, key)| KeyBinding::new(key, app::Shortcut(i), None)),
             );
-
-            gpui_kit::component::theme::Theme::update(cx, |theme| {
-                theme.highlight_theme = palette::islands_dark();
-            });
-
-            let menus = vec![
-                Menu::new("Файл").items([
-                    MenuItem::action("Открыть проект…", app::OpenProject),
-                    MenuItem::action("Быстрое открытие…", app::QuickOpen),
-                    MenuItem::action("Сохранить", app::SaveFile),
-                    MenuItem::action("Сохранить все", app::SaveAll),
-                    MenuItem::action("Переименовать…", app::RenameFile),
-                    MenuItem::action("Закрыть вкладку", app::CloseTab),
-                ]),
-                Menu::new("Код").items([
-                    MenuItem::action("Запустить тесты", app::RunTests),
-                    MenuItem::action("Следующее совпадение", app::NextMatch),
-                    MenuItem::action("Замена по проекту…", app::ReplaceProject),
-                    MenuItem::action("Добавить в OpenCode", app::OpenCodeSelection),
-                    MenuItem::action("Изменить через OpenCode…", app::OpenCodeEdit),
-                    MenuItem::action("Новая сессия OpenCode", app::NewOpenCode),
-                    MenuItem::action("Найти использования", app::FindReferences),
-                    MenuItem::action("Переименовать символ…", app::RenameSymbol),
-                    MenuItem::action("Форматировать документ", app::FormatFile),
-                    MenuItem::action("Следующая проблема", app::NextProblem),
-                    MenuItem::action("Предыдущая проблема", app::PrevProblem),
-                ]),
-                Menu::new("Отладка").items([
-                    MenuItem::action("Запуск или продолжение", app::DebugStart),
-                    MenuItem::action("Точка останова", app::TogglePoint),
-                    MenuItem::action("Шаг", app::DebugNext),
-                    MenuItem::action("Войти", app::DebugIn),
-                    MenuItem::action("Выйти", app::DebugOut),
-                    MenuItem::action("Остановить", app::DebugStop),
-                ]),
-                Menu::new("Вид").items([
-                    MenuItem::action("Палитра команд…", app::Palette),
-                    MenuItem::action("Git и проверка правок", app::SourceControl),
-                    MenuItem::action("Разделить редактор", app::SplitPane),
-                    MenuItem::action("Структура файла", app::Outline),
-                    MenuItem::action("OpenCode", app::ToggleOpenCode),
-                    MenuItem::action("Проблемы", app::ShowProblems),
-                    MenuItem::action("Проводник", app::ToggleSidebar),
-                    MenuItem::action("Поиск по проекту…", app::ProjectSearch),
-                    MenuItem::action("Терминал", app::ToggleTerminal),
-                ]),
-            ];
-            GlobalState::global_mut(cx).set_app_menus(menus.into_iter().map(Menu::owned).collect());
             // Same physical shortcuts on US and Russian ЙЦУКЕН layouts.
             cx.bind_keys([
+                KeyBinding::new("ctrl-,", app::OpenSettings, None),
+                KeyBinding::new("ctrl-б", app::OpenSettings, None),
+                KeyBinding::new("ctrl-=", app::ZoomIn, None),
+                KeyBinding::new("ctrl--", app::ZoomOut, None),
+                KeyBinding::new("ctrl-0", app::ZoomReset, None),
                 KeyBinding::new("f5", app::DebugStart, None),
                 KeyBinding::new("shift-f5", app::DebugStop, None),
                 KeyBinding::new("f10", app::DebugNext, None),

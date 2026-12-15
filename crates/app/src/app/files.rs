@@ -1,4 +1,4 @@
-use super::{ClientSlot, IdeApp, Language, highlighter_for, workspace};
+use super::{ClientSlot, IdeApp, Language, workspace};
 use gpui_kit::{
     component::{
         WindowExt,
@@ -84,7 +84,7 @@ pub(super) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
-fn moved(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
+pub(super) fn moved(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
     let tail = path.strip_prefix(from).ok()?;
     Some(if tail.as_os_str().is_empty() {
         to.to_owned()
@@ -375,6 +375,7 @@ impl IdeApp {
         }
         match op {
             Operation::Delete => {
+                self.php_file_op(Some(path), None, cx);
                 // An edit may have arrived after the confirmation. Keep it open.
                 let ids: Vec<_> = self
                     .buffers
@@ -389,6 +390,7 @@ impl IdeApp {
             }
             Operation::Rename => {
                 self.retarget_buffers(path, &target, cx);
+                self.php_file_op(Some(path), Some(&target), cx);
                 self.checkpoint(true, false, cx);
                 self.expanded = self
                     .expanded
@@ -396,46 +398,127 @@ impl IdeApp {
                     .map(|p| moved(&p, path, &target).unwrap_or(p))
                     .collect();
             }
-            Operation::File => self.open_file(target, window, cx),
+            Operation::File => {
+                self.php_file_op(None, Some(&target), cx);
+                self.open_file(target, window, cx)
+            }
             Operation::Folder => {}
         }
         self.refresh_status();
         cx.notify();
     }
 
-    fn retarget_buffers(&mut self, from: &Path, to: &Path, cx: &mut Context<Self>) {
+    /// Update open tabs and the tree after `WorkspaceEdit` resource operations
+    /// have already been applied on disk.
+    pub(super) fn apply_file_ops_ui(
+        &mut self,
+        ops: &[super::edits::FileOp],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for op in ops {
+            match op {
+                super::edits::FileOp::Rename { from, to, .. } => {
+                    self.file_epoch += 1;
+                    self.forget_locations(from);
+                    self.retarget_buffers(from, to, cx);
+                    self.php_file_op(Some(from), Some(to), cx);
+                    self.checkpoint(true, false, cx);
+                    self.expanded = self
+                        .expanded
+                        .drain()
+                        .map(|path| moved(&path, from, to).unwrap_or(path))
+                        .collect();
+                }
+                super::edits::FileOp::Delete { path, .. } => {
+                    self.file_epoch += 1;
+                    self.forget_locations(path);
+                    self.php_file_op(Some(path), None, cx);
+                    let ids: Vec<_> = self
+                        .buffers
+                        .iter()
+                        .filter(|buffer| buffer.path.starts_with(path))
+                        .map(|buffer| buffer.id)
+                        .collect();
+                    for id in ids {
+                        self.remove_buffer(id, window, cx);
+                    }
+                    self.expanded.retain(|entry| !entry.starts_with(path));
+                }
+                super::edits::FileOp::Create { path, .. } => {
+                    self.php_file_op(None, Some(path), cx);
+                    if let Some(parent) = path.parent() {
+                        self.expanded.insert(parent.to_path_buf());
+                    }
+                }
+            }
+        }
+        self.refresh_status();
+    }
+
+    pub(super) fn retarget_buffers(&mut self, from: &Path, to: &Path, cx: &mut Context<Self>) {
+        let php_engine = self.php.as_ref().map(|php| php.engine.clone());
+        let mut php_closes = Vec::new();
         for i in 0..self.buffers.len() {
             let Some(path) = moved(&self.buffers[i].path, from, to) else {
                 continue;
             };
             let uri = self.uri_for(&path);
-            let language = Language::from_path(&path);
-            let buffer = &mut self.buffers[i];
-            if buffer.opened
-                && let Some(ClientSlot::Ready { client, .. }) = self.clients.get(&buffer.language)
-            {
-                let _ = client.did_close(&buffer.uri);
-            }
-            buffer.path = path;
-            buffer.uri = uri;
-            buffer.language = language;
-            buffer.opened = false;
-            buffer.diagnostics = 0;
-            buffer.editor.update(cx, |state, cx| {
-                let lsp = state.lsp_mut();
-                lsp.hover_provider = None;
-                lsp.definition_provider = None;
-                lsp.completion_provider = None;
-                lsp.show_document = None;
-                if let Some(set) = state.diagnostics_mut() {
-                    set.clear();
+            let text = self.buffers[i].editor.read(cx).text().to_string();
+            let prefix: String = text.chars().take(4096).collect();
+            let language = Language::from_source(&path, &prefix);
+            let old_path = self.buffers[i].path.clone();
+            let old_uri = self.buffers[i].uri.clone();
+            let old_language = self.buffers[i].language;
+            if old_language == Language::Php {
+                if let Some(engine) = &php_engine {
+                    let token = engine.did_close_begin(&old_path);
+                    php_closes.push((old_path.clone(), token));
+                    if let Some(php) = &mut self.php {
+                        php.note_close(&old_path);
+                    }
                 }
-                state.set_highlighter(highlighter_for(language).name().to_string(), cx);
-            });
-            if language.has_language_server() && self.ensure_client(language, cx).is_some() {
+            } else if self.buffers[i].opened
+                && let Some(ClientSlot::Ready { client, .. }) = self.clients.get(&old_language)
+            {
+                let _ = client.did_close(&old_uri);
+            }
+            {
+                let buffer = &mut self.buffers[i];
+                buffer.path = path.clone();
+                buffer.uri = uri;
+                buffer.language = language;
+                buffer.opened = false;
+                buffer.diagnostics = 0;
+                buffer.editor.update(cx, |state, cx| {
+                    let lsp = state.lsp_mut();
+                    lsp.inlay_hint_provider = None;
+                    lsp.code_action_providers.clear();
+                    lsp.hover_provider = None;
+                    lsp.definition_provider = None;
+                    lsp.completion_provider = None;
+                    lsp.show_document = None;
+                    if let Some(set) = state.diagnostics_mut() {
+                        set.clear();
+                    }
+                    state.set_highlighter(language.highlighter_name().to_string(), cx);
+                });
+            }
+            if language == Language::Php {
+                if let Some(engine) = &php_engine {
+                    let diagnostics = engine.did_open(&path, &text);
+                    if let Some(php) = &mut self.php {
+                        php.note_open(&path, diagnostics);
+                    }
+                    self.buffers[i].opened = true;
+                    let buffer = &self.buffers[i];
+                    self.attach_php_providers(buffer, engine.clone(), cx);
+                }
+            } else if language.has_language_server() && self.ensure_client(language, cx).is_some() {
                 self.sync_language_buffers(language, cx);
             }
         }
+        self.finish_php_close(php_closes, cx);
         self.refresh_status();
     }
 }

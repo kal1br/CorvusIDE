@@ -44,8 +44,10 @@ fn launch(root: PathBuf, config: Value) -> (mpsc::Sender<String>, smol::channel:
                 return;
             }
         };
-        let mut input = child.stdin.take().unwrap();
-        let err = child.stderr.take().unwrap();
+        let (Some(mut input), Some(err)) = (child.stdin.take(), child.stderr.take()) else {
+            let _ = out.send_blocking(json!({"output":"Не удалось открыть потоки отладчика"}));
+            return;
+        };
         let sender = out.clone();
         std::thread::spawn(move || {
             for line in BufReader::new(err).lines().map_while(Result::ok) {
@@ -64,7 +66,11 @@ fn launch(root: PathBuf, config: Value) -> (mpsc::Sender<String>, smol::channel:
                 }
             }
         });
-        let stdout = child.stdout.take().unwrap();
+        let Some(stdout) = child.stdout.take() else {
+            let _ = out.send_blocking(json!({"output":"Не удалось открыть stdout отладчика"}));
+            let _ = child.wait();
+            return;
+        };
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
             if let Ok(value) = serde_json::from_str::<Value>(&line)
                 && out.send_blocking(value).is_err()
@@ -131,7 +137,10 @@ impl IdeApp {
             self.debugger.state = "Сначала сохраните файлы · Ctrl+Shift+S".into();
             return;
         }
-        let root = self.root.clone().unwrap();
+        let Some(root) = self.root.clone() else {
+            self.debugger.state = "Сначала откройте проект".into();
+            return;
+        };
         let generation = self.project_generation;
         let (sender, events) = launch(
             root.clone(),

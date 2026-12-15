@@ -26,12 +26,17 @@ fn query(root: &Path, file: &str, sql: &str, page: usize) -> Result<ResultSet, S
         .spawn()
         .map_err(|e| format!("Нужен Python 3 с SQLite · {e}"))?;
     let payload = json!({"file":file,"sql":sql,"page":page});
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(payload.to_string().as_bytes())
-        .map_err(|e| e.to_string())?;
+    let Some(mut stdin) = child.stdin.take() else {
+        return Err("Не удалось открыть stdin интерпретатора".into());
+    };
+    let write_result = stdin.write_all(payload.to_string().as_bytes());
+    // Close stdin so the Python helper sees EOF and can finish.
+    drop(stdin);
+    if let Err(err) = write_result {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(err.to_string());
+    }
     let result = child.wait_with_output().map_err(|e| e.to_string())?;
     if !result.status.success() {
         return Err(String::from_utf8_lossy(&result.stderr)

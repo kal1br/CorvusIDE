@@ -6,7 +6,7 @@ use std::sync::{Arc, LazyLock};
 
 // GPUI exposes ThemeStyle through its theme file format.
 fn token(hex: u32) -> Option<ThemeStyle> {
-    Some(serde_json::from_value(serde_json::json!({"color": rgb(hex)})).expect("valid RGB token"))
+    serde_json::from_value(serde_json::json!({"color": rgb(hex)})).ok()
 }
 
 pub fn islands_dark() -> Arc<HighlightTheme> {

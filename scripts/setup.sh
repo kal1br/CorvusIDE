@@ -31,15 +31,12 @@ else
   echo "    cargo already installed: $(cargo --version)"
 fi
 
-echo "==> Language servers (optional, for the spike matrix)"
+echo "==> Language servers (optional, for Go)"
 if ! need gopls && need go; then
   echo "    installing gopls ..."
   go install golang.org/x/tools/gopls@latest || true
 fi
-if ! need phpactor && need composer; then
-  echo "    installing phpactor ..."
-  composer global require phpactor/phpactor || true
-fi
+echo "    PHP is handled by the embedded engine (no language server needed)."
 
 echo
 echo "==> Done. Next:"

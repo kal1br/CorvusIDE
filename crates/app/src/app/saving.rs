@@ -169,8 +169,12 @@ impl IdeApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let php_engine = self.php.as_ref().map(|php| php.engine.clone());
+        let mut php_diagnostics = Vec::new();
         for (id, _) in self.revisions(&action) {
-            let buffer = self.buffers.iter_mut().find(|b| b.id == id).unwrap();
+            let Some(buffer) = self.buffers.iter_mut().find(|b| b.id == id) else {
+                continue;
+            };
             let path = buffer.path.display().to_string();
             let text = buffer.editor.read(cx).text().to_string();
             let expected = match &approved {
@@ -196,10 +200,28 @@ impl IdeApp {
             match result {
                 Ok(SaveResult::Saved) => {
                     buffer.dirty = false;
+                    buffer.recovered = false;
+                    buffer.autosave_at = None;
                     self.recovery.changed = true;
-                    self.changes.remember(&buffer.path, &buffer.saved_text);
+                    let previous = expected.and_then(|data| std::str::from_utf8(data).ok());
+                    let mut history_error = None;
+                    if let Some(previous) = previous.filter(|s| *s != text) {
+                        self.changes.remember(&buffer.path, previous);
+                        if self.preferences.history
+                            && let Some(dir) =
+                                self.root.as_deref().and_then(super::history::directory)
+                        {
+                            history_error =
+                                super::history::record(&dir, &buffer.path, previous).err();
+                        }
+                    }
                     buffer.saved_text = text;
-                    if buffer.opened
+                    if buffer.language == super::Language::Php {
+                        if let Some(engine) = &php_engine {
+                            let diagnostics = engine.upsert_file(&buffer.path, &buffer.saved_text);
+                            php_diagnostics.push((buffer.path.clone(), diagnostics));
+                        }
+                    } else if buffer.opened
                         && let Some(super::ClientSlot::Ready { client, .. }) =
                             self.clients.get(&buffer.language)
                     {
@@ -207,6 +229,9 @@ impl IdeApp {
                     }
                     self.refresh_status();
                     self.status.push_str("  ·  сохранено");
+                    if let Some(err) = history_error {
+                        self.status.push_str(&format!(" · ошибка истории: {err}"));
+                    }
                     self.mark_changes(id, true, cx);
                     cx.notify();
                 }
@@ -242,6 +267,11 @@ impl IdeApp {
                     cx.notify();
                     return;
                 }
+            }
+        }
+        if let Some(php) = &mut self.php {
+            for (path, diagnostics) in php_diagnostics {
+                php.note_change(&path, diagnostics);
             }
         }
         self.finish_action(action, window, cx);

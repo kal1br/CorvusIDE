@@ -12,6 +12,9 @@ use std::{
     time::Duration,
 };
 
+/// Upper bound for a recovery snapshot read from disk.
+const MAX_RECOVERY_BYTES: u64 = 64 * 1024 * 1024;
+
 #[derive(Serialize, Deserialize)]
 struct Draft {
     path: PathBuf,
@@ -52,6 +55,10 @@ impl Store {
             .write(true)
             .open(path.with_extension("lock"))?;
         lock.try_lock().map_err(io::Error::from)?;
+        let too_large = fs::metadata(&path).is_ok_and(|meta| meta.len() > MAX_RECOVERY_BYTES);
+        if too_large {
+            return Err(io::Error::other("Резервная копия слишком большая"));
+        }
         let drafts = match fs::read(&path) {
             Ok(data) => {
                 let snapshot: Snapshot = serde_json::from_slice(&data)?;
@@ -77,13 +84,17 @@ impl Store {
         let temp = if snapshot.drafts.is_empty() {
             None
         } else {
-            let mut file = tempfile::NamedTempFile::new_in(self.path.parent().unwrap())?;
+            let parent = self.path.parent().unwrap_or_else(|| Path::new("."));
+            let mut file = tempfile::NamedTempFile::new_in(parent)?;
             serde_json::to_writer(&mut file, &snapshot)?;
             file.flush()?;
             file.as_file().sync_data()?;
             Some(file)
         };
-        let mut latest = self.revision.lock().unwrap();
+        let mut latest = self
+            .revision
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if revision <= *latest {
             return Ok(());
         }
@@ -138,8 +149,12 @@ impl IdeApp {
                 b
             } else {
                 self.install_file(draft.path, draft.text, window, cx);
-                self.buffers.last_mut().unwrap()
+                let Some(buffer) = self.buffers.last_mut() else {
+                    continue;
+                };
+                buffer
             };
+            buffer.recovered = true;
             buffer.saved_text = draft.base;
             buffer.dirty = true;
             buffer.editor.update(cx, |state, cx| {
@@ -233,26 +248,53 @@ impl IdeApp {
 
     pub(super) fn watch_recovery(window: &Window, cx: &mut Context<Self>) {
         let handle = window.window_handle();
-        cx.spawn(async move |view, cx| {
-            let mut tick = 0;
-            loop {
-                smol::Timer::after(Duration::from_secs(1)).await;
-                tick += 1;
-                if view
-                    .update(cx, |this, cx| {
-                        this.checkpoint(false, false, cx);
-                        if tick == 3 {
-                            tick = 0;
-                            this.check_disk(handle, cx);
-                        }
-                    })
-                    .is_err()
-                {
-                    break;
+        let view = cx.weak_entity();
+        window
+            .spawn(cx, async move |cx| {
+                let mut tick = 0;
+                loop {
+                    smol::Timer::after(Duration::from_secs(1)).await;
+                    tick += 1;
+                    if cx
+                        .update(|window, cx| {
+                            view.update(cx, |this, cx| {
+                                this.checkpoint(false, false, cx);
+                                if this.preferences.autosave
+                                    && !this.prompt_pending
+                                    && !this.file_busy
+                                    && !this.restoring
+                                {
+                                    let now = std::time::Instant::now();
+                                    if let Some(b) = this.buffers.iter_mut().find(|b| {
+                                        b.dirty
+                                            && !b.recovered
+                                            && b.autosave_at.is_some_and(|t| t <= now)
+                                    }) {
+                                        b.autosave_at = None;
+                                        let id = b.id;
+                                        this.request_action(
+                                            super::ActionAfterSave::Save(id),
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                }
+                                if tick == 3 || tick == 6 {
+                                    this.check_disk(handle, cx);
+                                }
+                                if tick == 6 {
+                                    tick = 0;
+                                    this.poll_git(cx);
+                                }
+                            })
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
                 }
-            }
-        })
-        .detach();
+            })
+            .detach();
     }
 }
 
@@ -262,7 +304,9 @@ pub(crate) fn install_panic_log() {
     };
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let _ = fs::create_dir_all(path.parent().unwrap());
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
         if fs::metadata(&path).is_ok_and(|m| m.len() > 2_000_000) {
             let _ = fs::rename(&path, path.with_extension("previous.log"));
         }

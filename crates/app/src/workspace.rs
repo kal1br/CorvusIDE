@@ -20,14 +20,6 @@ const MAX_ENTRIES: usize = 5_000;
 /// Directories that are never useful in the sidebar.
 const IGNORED_DIRS: &[&str] = &["target", "node_modules", "vendor", "dist", "__pycache__"];
 
-/// A WSL distribution discovered through `wsl.exe`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WslDistro {
-    pub name: String,
-    /// `\\wsl.localhost\<distro>\home\<user>` when it can be resolved.
-    pub home: Option<PathBuf>,
-}
-
 /// `true` for paths that live inside a WSL distribution.
 ///
 /// On Windows these arrive either from the `\\wsl.localhost\<distro>\...` UNC
@@ -245,33 +237,6 @@ fn root_label(root: &Path) -> String {
         .unwrap_or_else(|| root.display().to_string())
 }
 
-/// Discover installed WSL distributions.
-///
-/// Returns an empty list on non-Windows hosts.
-pub fn discover_wsl() -> Vec<WslDistro> {
-    #[cfg(windows)]
-    {
-        windows::discover()
-    }
-    #[cfg(not(windows))]
-    {
-        Vec::new()
-    }
-}
-
-/// Convert a Linux path inside a distribution to its Windows UNC path.
-#[cfg_attr(not(windows), allow(dead_code))]
-pub fn unc_path(distro: &str, unix_path: &str) -> PathBuf {
-    unc_path_with_host("wsl.localhost", distro, unix_path)
-}
-
-#[cfg_attr(not(windows), allow(dead_code))]
-fn unc_path_with_host(host: &str, distro: &str, unix_path: &str) -> PathBuf {
-    let trimmed = unix_path.trim().trim_end_matches('/');
-    let suffix = trimmed.replace('/', r"\");
-    PathBuf::from(format!(r"\\{host}\{distro}{suffix}"))
-}
-
 /// Make a project root absolute and canonical when possible.
 ///
 /// WSL UNC paths are kept verbatim (canonicalizing may fail or add a `\\?\UNC`
@@ -304,23 +269,6 @@ fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
         PathBuf::from(rest)
     } else {
         path
-    }
-}
-
-/// `wsl.exe -l -q` writes UTF-16LE, while commands run inside the distribution
-/// write UTF-8. Detect UTF-16 by its NUL bytes.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn decode_wsl_output(bytes: &[u8]) -> String {
-    if bytes.contains(&0) {
-        let units: Vec<u16> = bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|pair| u16::from_le_bytes(*pair))
-            .collect();
-        String::from_utf16_lossy(&units)
-    } else {
-        String::from_utf8_lossy(bytes).into_owned()
     }
 }
 
@@ -380,7 +328,9 @@ impl WslPathMap {
 
     /// The URI the language server sees for a Linux path.
     pub fn unix_uri(&self, unix_path: &str) -> String {
-        let mut url = url::Url::parse("file:///").expect("static file URL");
+        let Ok(mut url) = url::Url::parse("file:///") else {
+            return format!("file://{}", unix_path.replace(' ', "%20"));
+        };
         url.set_path(unix_path);
         url.to_string()
     }
@@ -428,8 +378,9 @@ pub struct WslServer {
 /// Human-readable name of the server used for a language.
 pub fn server_name(language: Language) -> &'static str {
     match language {
+        Language::JavaScript | Language::TypeScript | Language::Tsx => "typescript-language-server",
         Language::Go => "gopls",
-        Language::Php => "phpactor",
+        Language::Php => "встроенный PHP-движок",
         _ => "language server",
     }
 }
@@ -445,19 +396,15 @@ pub fn wsl_server(map: &WslPathMap, unix_root: &str, language: Language) -> Opti
     }
 
     let (name, args): (&str, &[&str]) = match language {
+        Language::JavaScript | Language::TypeScript | Language::Tsx => {
+            (server_name(language), &["--stdio"])
+        }
         Language::Go => ("gopls", &[]),
-        Language::Php => ("phpactor", &["language-server"]),
+        // PHP is served by the embedded engine and needs no external server.
+        Language::Php => return None,
         _ => return None,
     };
 
-    if crate::portable::dir(name).is_some() {
-        let mut command = wsl_command(map, unix_root, name);
-        command.args(args);
-        return Some(WslServer {
-            command,
-            label: format!("{name} (WSL)"),
-        });
-    }
     let home = unix_home(unix_root);
     let server = candidate_paths(language, home.as_deref())
         .into_iter()
@@ -484,7 +431,6 @@ pub fn wsl_command(map: &WslPathMap, unix_root: &str, server: &str) -> std::proc
             "/usr/bin/env",
             &format!("PATH={path}"),
         ])
-        .args(crate::portable::wsl_args())
         .arg(server);
     command.current_dir("C:\\");
     command
@@ -526,16 +472,22 @@ fn unix_home(unix_path: &str) -> Option<String> {
 
 fn candidate_paths(language: Language, home: Option<&str>) -> Vec<String> {
     let mut paths = Vec::new();
+    if matches!(
+        language,
+        Language::JavaScript | Language::TypeScript | Language::Tsx
+    ) {
+        let name = server_name(language);
+        if let Some(home) = home {
+            paths.push(format!("{home}/.local/bin/{name}"));
+        }
+        paths.extend([format!("/usr/local/bin/{name}"), format!("/usr/bin/{name}")]);
+        return paths;
+    }
     if let Some(home) = home {
         match language {
             Language::Go => {
                 paths.push(format!("{home}/go/bin/gopls"));
                 paths.push(format!("{home}/.local/bin/gopls"));
-            }
-            Language::Php => {
-                paths.push(format!("{home}/.config/composer/vendor/bin/phpactor"));
-                paths.push(format!("{home}/.composer/vendor/bin/phpactor"));
-                paths.push(format!("{home}/.local/bin/phpactor"));
             }
             _ => {}
         }
@@ -550,9 +502,6 @@ fn candidate_paths(language: Language, home: Option<&str>) -> Vec<String> {
             ]
             .map(str::to_string),
         ),
-        Language::Php => {
-            paths.extend(["/usr/local/bin/phpactor", "/usr/bin/phpactor"].map(str::to_string))
-        }
         _ => {}
     }
 
@@ -564,65 +513,6 @@ fn strip_prefix_ci<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
         .then(|| &value[prefix.len()..])
 }
 
-#[cfg(windows)]
-mod windows {
-    use super::*;
-    use std::process::Command;
-
-    pub fn discover() -> Vec<WslDistro> {
-        let Some(stdout) = run(&["-l", "-q"]) else {
-            return Vec::new();
-        };
-
-        decode_wsl_output(&stdout)
-            .lines()
-            .map(|line| {
-                line.trim_matches(|ch: char| ch == '\0' || ch == '\u{feff}' || ch.is_whitespace())
-            })
-            .filter(|name| !name.is_empty() && !name.starts_with("docker-desktop"))
-            .map(|name| WslDistro {
-                name: name.to_string(),
-                home: resolve_home(name),
-            })
-            .collect()
-    }
-
-    fn resolve_home(distro: &str) -> Option<PathBuf> {
-        let stdout = run(&["-d", distro, "--", "sh", "-c", r#"printf %s "$HOME""#])?;
-        let home = String::from_utf8_lossy(&stdout).trim().to_string();
-        if home.is_empty() {
-            return None;
-        }
-
-        // `wsl.localhost` exists on current Windows; `wsl$` is the fallback for
-        // older builds. Prefer the one that actually resolves, but still return
-        // the modern path if neither check succeeds: the share may simply not
-        // be mounted yet, and the tree will report the error on open.
-        let current = unc_path(distro, &home);
-        if current.is_dir() {
-            return Some(current);
-        }
-        let legacy = unc_path_with_host("wsl$", distro, &home);
-        if legacy.is_dir() {
-            return Some(legacy);
-        }
-        Some(current)
-    }
-
-    fn run(args: &[&str]) -> Option<Vec<u8>> {
-        let mut command = Command::new("wsl.exe");
-        command.args(args);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            command.creation_flags(CREATE_NO_WINDOW);
-        }
-        let output = command.output().ok()?;
-        output.status.success().then_some(output.stdout)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -632,18 +522,6 @@ mod tests {
         assert!(is_wsl_unc(Path::new(r"\\wsl.localhost\Ubuntu\home\vova")));
         assert!(is_wsl_unc(Path::new(r"\\wsl$\Ubuntu\home\vova")));
         assert!(!is_wsl_unc(Path::new(r"C:\Users\vova\project")));
-    }
-
-    #[test]
-    fn converts_linux_paths_to_unc() {
-        assert_eq!(
-            unc_path("Ubuntu", "/home/vova/projects"),
-            PathBuf::from(r"\\wsl.localhost\Ubuntu\home\vova\projects")
-        );
-        assert_eq!(
-            unc_path("Ubuntu", "/"),
-            PathBuf::from(r"\\wsl.localhost\Ubuntu")
-        );
     }
 
     #[test]
@@ -692,7 +570,7 @@ mod tests {
         assert!(go.contains(&"/usr/local/go/bin/gopls".to_string()));
 
         let php = candidate_paths(Language::Php, Some("/home/vova"));
-        assert!(php.contains(&"/home/vova/.config/composer/vendor/bin/phpactor".to_string()));
+        assert!(php.is_empty());
     }
 
     #[test]
@@ -739,20 +617,6 @@ mod tests {
         assert!(!is_ignored("crates"));
         assert!(!is_ignored(".env"));
         assert!(!is_ignored(".env.local"));
-    }
-
-    #[test]
-    fn decodes_utf16_wsl_output() {
-        let utf16: Vec<u8> = "Ubuntu\nDebian\n"
-            .encode_utf16()
-            .flat_map(|unit| unit.to_le_bytes())
-            .collect();
-        assert_eq!(decode_wsl_output(&utf16), "Ubuntu\nDebian\n");
-    }
-
-    #[test]
-    fn decodes_utf8_command_output() {
-        assert_eq!(decode_wsl_output(b"/home/vova\n"), "/home/vova\n");
     }
 
     #[test]

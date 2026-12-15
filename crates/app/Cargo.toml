@@ -10,14 +10,16 @@ name = "corvus-ide"
 path = "src/main.rs"
 
 [dependencies]
-gpui-kit = { version = "0.13", features = [
-    "tree-sitter-bash",
-    "tree-sitter-go",
-    "tree-sitter-html",
-    "tree-sitter-javascript",
-    "tree-sitter-markdown",
-    "tree-sitter-php",
-] }
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
+gpui-kit = { version = "0.13", features = ["tree-sitter-languages"] }
+tree-sitter-dockerfile-orchard = "0.1"
+tree-sitter-gomod-orchard = "0.5"
+tree-sitter-gosum-orchard = "0.3"
+tree-sitter-gitignore = { package = "konomanoasa-tree-sitter-gitignore", version = "0.9" }
+tree-sitter-ini = "1.4"
+tree-sitter-powershell = "0.26"
+tree-sitter-xml = "0.7"
 corvus-core = { path = "../core" }
 lsp-types = { version = "0.97", features = ["proposed"] }
 percent-encoding = "2"
@@ -25,9 +27,6 @@ serde.workspace = true
 serde_json.workspace = true
 url.workspace = true
 tempfile = "3"
-flate2 = "1"
-tar = "0.4.46"
-sha2 = "0.10"
 smol = "2"
 similar = "2.7"
 jiff = "0.2"

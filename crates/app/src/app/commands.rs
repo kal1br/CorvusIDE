@@ -7,6 +7,7 @@ pub(super) struct Tools {
     pub(super) index_ms: u128,
     pub(super) read_ms: u128,
     pub(super) edit_us: u128,
+    pub(super) input: super::ai_runtime::SampleWindow,
     back: Vec<(PathBuf, Position)>,
     forward: Vec<(PathBuf, Position)>,
     travelling: bool,
@@ -34,12 +35,14 @@ impl Tools {
 pub(super) enum Choice {
     Action(fn(&mut IdeApp, &mut Window, &mut Context<IdeApp>)),
     Revision(u64, Arc<String>),
+    Syntax(u64, Option<SharedString>),
     Task(&'static str),
     Location(PathBuf, lsp_types::Position),
     Line(u32),
     Ai(&'static str),
     Session(String),
     Branch(String),
+    RemoteBranch(String),
 }
 #[derive(Clone)]
 pub(super) enum Prompt {
@@ -51,10 +54,28 @@ pub(super) enum Prompt {
     Commit,
     Branch,
     Http,
+    Ssh,
     Sql(String),
     Database,
 }
 const TASKS: &[(&str, &str)] = &[
+    ("Docker · Контейнеры", "docker ps -a"),
+    ("Docker · Образы", "docker images"),
+    ("Docker Compose · Сервисы", "docker compose ps"),
+    ("Docker Compose · Журнал", "docker compose logs --tail 200"),
+    ("Docker Compose · Запустить сервисы", "docker compose up -d"),
+    ("Docker Compose · Остановить сервисы", "docker compose stop"),
+    (
+        "Git · Список отложенных изменений",
+        "git --no-pager stash list",
+    ),
+    ("npm · Скрипты", "npm run"),
+    ("npm · Запустить dev-сервер", "npm run dev"),
+    ("npm · Сборка", "npm run build"),
+    ("npm · Тесты", "npm test"),
+    ("npm · Проверка кода", "npm run lint"),
+    ("Laravel · Статус миграций", "php artisan migrate:status"),
+    ("Laravel · Сведения о проекте", "php artisan about"),
     ("Go · Все тесты", "go test ./..."),
     ("Go · Проверить код", "go vet ./..."),
     ("Go · golangci-lint", "golangci-lint run"),
@@ -73,6 +94,21 @@ const TASKS: &[(&str, &str)] = &[
     ("База данных · PostgreSQL", "psql"),
     ("База данных · MySQL", "mysql"),
 ];
+
+fn metric_text(summary: Option<super::ai_runtime::Summary>, unit: &str) -> String {
+    match summary {
+        Some(s) => format!("p50 {} / p95 {} / посл. {} {unit}", s.p50, s.p95, s.last),
+        None => "нет замеров".into(),
+    }
+}
+
+fn valid_ssh_host(value: &str) -> bool {
+    !value.is_empty()
+        && !value.starts_with('-')
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || "@.-_:[]".contains(ch))
+}
 
 fn symbols(text: &str) -> Vec<(String, Choice)> {
     text.lines()
@@ -118,7 +154,7 @@ fn symbols(text: &str) -> Vec<(String, Choice)> {
                         "{}   ·   {}",
                         line.split('{')
                             .next()
-                            .unwrap()
+                            .unwrap_or(line)
                             .trim()
                             .chars()
                             .take(100)
@@ -131,6 +167,29 @@ fn symbols(text: &str) -> Vec<(String, Choice)> {
         })
         .collect()
 }
+fn outline_symbols(
+    symbols: &[lsp_types::DocumentSymbol],
+    path: &Path,
+    depth: usize,
+) -> Vec<(String, Choice)> {
+    let mut rows = Vec::new();
+    for symbol in symbols {
+        let indent = "  ".repeat(depth);
+        rows.push((
+            format!(
+                "{indent}{}   ·   {}",
+                symbol.name,
+                symbol.selection_range.start.line.saturating_add(1)
+            ),
+            Choice::Location(path.to_path_buf(), symbol.selection_range.start),
+        ));
+        if let Some(children) = &symbol.children {
+            rows.extend(outline_symbols(children, path, depth + 1));
+        }
+    }
+    rows
+}
+
 fn next_range(
     text: &str,
     mut range: std::ops::Range<usize>,
@@ -153,6 +212,18 @@ fn next_range(
         .min_by_key(|r| (r.start < range.end, r.start))
 }
 impl IdeApp {
+    pub(super) fn pick_syntax(&mut self, w: &mut Window, c: &mut Context<Self>) {
+        let Some(id) = self.active else { return };
+        let mut rows = vec![("Определить автоматически".into(), Choice::Syntax(id, None))];
+        rows.extend(crate::languages::choices().into_iter().map(|name| {
+            (
+                crate::languages::caption(&name),
+                Choice::Syntax(id, Some(name)),
+            )
+        }));
+        self.picker(Some(rows), w, c);
+    }
+
     pub(super) fn palette(&mut self, w: &mut Window, c: &mut Context<Self>) {
         use Choice::Action;
         let mut rows: Vec<(&str, Choice)> = vec![
@@ -177,6 +248,30 @@ impl IdeApp {
                 "Git · Создать ветку",
                 Action(|a, w, c| a.ask_text(Prompt::Branch, w, c)),
             ),
+            (
+                "Git · Fetch",
+                Action(|a, _, c| a.git_mutate(vec!["fetch".into(), "--all".into()], c)),
+            ),
+            (
+                "Git · Pull",
+                Action(|a, _, c| a.git_mutate(vec!["pull".into(), "--ff-only".into()], c)),
+            ),
+            (
+                "Git · Push",
+                Action(|a, _, c| a.git_mutate(vec!["push".into()], c)),
+            ),
+            (
+                "Git · Граф коммитов",
+                Action(|a, _, c| a.git_history(false, c)),
+            ),
+            (
+                "Git · История текущего файла",
+                Action(|a, _, c| a.git_history(true, c)),
+            ),
+            (
+                "SSH · Открыть терминал…",
+                Action(|a, w, c| a.ask_text(Prompt::Ssh, w, c)),
+            ),
             ("Git · Blame текущей строки", Action(|a, _, c| a.blame(c))),
             ("Свернуть все блоки", Action(|a, _, c| a.fold(true, c))),
             ("Развернуть все блоки", Action(|a, _, c| a.fold(false, c))),
@@ -188,14 +283,31 @@ impl IdeApp {
                         if !a.tools.pinned.remove(&id) {
                             a.tools.pinned.insert(id);
                         }
+                        a.order_tabs();
+                        a.persist(c);
                         c.notify()
                     }
                 }),
             ),
+            ("Настройки   Ctrl+,", Action(Self::open_settings)),
+            ("Отменить многофайловую правку", Action(Self::undo_batch)),
+            ("Подсветка синтаксиса…", Action(Self::pick_syntax)),
             ("Локальная история файла", Action(Self::local_history)),
             (
                 "Упорядочить импорты",
                 Action(|a, w, c| a.run_command(intelligence::Command::Imports, w, c)),
+            ),
+            (
+                "Исправить все проблемы (LSP)",
+                Action(|a, w, c| a.run_command(intelligence::Command::FixAll, w, c)),
+            ),
+            (
+                "LSP · Перезапустить сервер",
+                Action(|a, _, c| a.restart_lsp(None, c)),
+            ),
+            (
+                "PHP · Переиндексировать проект",
+                Action(|a, _, c| a.restart_php(c)),
             ),
             (
                 "Laravel · Перейти к Blade, маршруту, конфигурации или контроллеру",
@@ -206,11 +318,12 @@ impl IdeApp {
                 "Производительность · Последние замеры",
                 Action(|a, _, c| {
                     a.status = format!(
-                        "Индекс · {} файлов за {} мс   |   Открытие · {} мс   |   Обработка правки · {} мкс",
+                        "Индекс · {} файлов за {} мс   |   Открытие · {} мс   |   Ввод · {}   |   {}",
                         a.index.as_ref().map_or(0, |i| i.len()),
                         a.tools.index_ms,
                         a.tools.read_ms,
-                        a.tools.edit_us
+                        metric_text(a.tools.input.summary(), "мкс"),
+                        a.ai_summary()
                     );
                     c.notify()
                 }),
@@ -269,6 +382,10 @@ impl IdeApp {
                 Action(|a, w, c| a.oc_attach(None, true, w, c)),
             ),
             (
+                "OpenCode · Приложить контекст AI (буферы, символы, поиск)",
+                Action(Self::oc_attach_context),
+            ),
+            (
                 "OpenCode · Сообщение коммита",
                 Action(|a, w, c| {
                     a.ai_prompt("Предложи сообщение коммита по git diff --cached. Не меняй файлы и не делай коммит.",false,w,c)
@@ -295,14 +412,39 @@ impl IdeApp {
     pub(super) fn execute_choice(&mut self, choice: Choice, w: &mut Window, c: &mut Context<Self>) {
         match choice {
             Choice::Location(path, pos) => self.load_file(path, Some(Jump::Lsp(pos)), w, c),
+            Choice::Syntax(id, name) => {
+                if let Some(b) = self.buffers.iter().find(|b| b.id == id) {
+                    b.editor.update(c, |state, c| {
+                        let name = name.unwrap_or_else(|| {
+                            let text: String = state.text().chars().take(4096).collect();
+                            Language::from_source(&b.path, &text)
+                                .highlighter_name()
+                                .into()
+                        });
+                        state.set_highlighter(name, c);
+                    });
+                    c.notify();
+                }
+            }
             Choice::Revision(id, text) => self.restore_version(id, text, c),
             Choice::Action(f) => f(self, w, c),
             Choice::Line(n) => self.go_line(n, w, c),
             Choice::Task(cmd) => {
-                self.task(cmd.split_whitespace().map(str::to_owned).collect(), w, c)
+                let mut args: Vec<_> = cmd.split_whitespace().map(str::to_owned).collect();
+                if cfg!(windows)
+                    && self.path_map.is_none()
+                    && matches!(args[0].as_str(), "npm" | "composer")
+                {
+                    args.splice(..0, ["cmd.exe".into(), "/d".into(), "/c".into()]);
+                }
+                self.task(args, w, c)
             }
             Choice::Ai(s) => self.ai_prompt(s, true, w, c),
             Choice::Session(id) => self.oc_switch(Some(id), w, c),
+            Choice::RemoteBranch(name) => self.git_mutate(
+                vec!["switch".into(), "--track".into(), "--".into(), name],
+                c,
+            ),
             Choice::Branch(name) => self.git_mutate(vec!["switch".into(), "--".into(), name], c),
         }
     }
@@ -320,6 +462,7 @@ impl IdeApp {
             Prompt::Commit => "Git · Сообщение коммита",
             Prompt::Branch => "Git · Имя новой ветки",
             Prompt::Http => "HTTP GET · URL",
+            Prompt::Ssh => "SSH · пользователь@сервер или имя из конфигурации",
             Prompt::Database => "SQLite · Путь к базе (только чтение)",
         };
         let input = c.new(|c| {
@@ -369,6 +512,15 @@ impl IdeApp {
             Prompt::Replace(find) => self.replace_project_text(find, s, c),
             Prompt::Commit => self.git_mutate(vec!["commit".into(), "-m".into(), s], c),
             Prompt::Branch => self.git_mutate(vec!["switch".into(), "-c".into(), s], c),
+            Prompt::Ssh => {
+                let host = s.trim();
+                if valid_ssh_host(host) {
+                    self.task(vec!["ssh".into(), host.into()], w, c);
+                } else {
+                    self.status = "Укажите имя хоста без параметров SSH".into();
+                    c.notify();
+                }
+            }
             Prompt::Http => {
                 if matches!(url::Url::parse(&s),Ok(u) if matches!(u.scheme(),"http"|"https")) {
                     self.task(
@@ -503,6 +655,18 @@ impl IdeApp {
         }
     }
     pub(super) fn outline(&mut self, w: &mut Window, c: &mut Context<Self>) {
+        if let Some(buffer) = self
+            .buffers
+            .iter()
+            .find(|b| Some(b.id) == self.active)
+            .filter(|b| b.language == Language::Php)
+            && let Some(php) = &self.php
+        {
+            let path = buffer.path.clone();
+            let rows = outline_symbols(&php.engine.document_symbols(&path), &path, 0);
+            self.picker(Some(rows), w, c);
+            return;
+        }
         if let Some(e) = self.active_editor() {
             self.picker(Some(symbols(&e.read(c).text().to_string())), w, c)
         }
@@ -676,6 +840,15 @@ impl IdeApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[::core::prelude::v1::test]
+    fn ssh_accepts_destinations_only() {
+        for value in ["work", "user@my-server", "dev@192.0.2.1", "::1"] {
+            assert!(valid_ssh_host(value));
+        }
+        for value in ["", "-V", "-p22", "host cmd", "host;foo"] {
+            assert!(!valid_ssh_host(value));
+        }
+    }
     #[::core::prelude::v1::test]
     fn next_unicode() {
         assert_eq!(next_range("ёж ёж", 2..2, &[]), Some(0..4));

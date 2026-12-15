@@ -8,12 +8,7 @@ pub(super) fn command(root: &Path, program: &str) -> Result<std::process::Comman
             program,
         )
     } else {
-        let executable = match program {
-            "python" | "python3" => crate::portable::dir("python").map(|d| d.join("python.exe")),
-            _ => None,
-        };
-        let mut cmd =
-            std::process::Command::new(executable.as_deref().unwrap_or_else(|| Path::new(program)));
+        let mut cmd = std::process::Command::new(program);
         cmd.current_dir(root);
         cmd
     };
@@ -30,7 +25,7 @@ use std::{
     process::Stdio,
     sync::mpsc,
 };
-type Read = (Value, mpsc::Sender<Value>);
+type Read = (Value, mpsc::Sender<Value>, Duration);
 #[derive(Clone)]
 pub(super) struct Agent {
     root: PathBuf,
@@ -60,8 +55,9 @@ impl Agent {
             else {
                 return;
             };
-            let mut input = proc.stdin.take().unwrap();
-            let output = proc.stdout.take().unwrap();
+            let (Some(mut input), Some(output)) = (proc.stdin.take(), proc.stdout.take()) else {
+                return;
+            };
             let (send, answers) = mpsc::channel();
             std::thread::spawn(move || {
                 for line in BufReader::new(output).lines().map_while(Result::ok) {
@@ -80,11 +76,14 @@ impl Agent {
                     }
                 }
             });
-            for (file, reply) in queue {
-                if writeln!(input, "{}", serde_json::to_string(&file).unwrap()).is_err() {
+            for (file, reply, timeout) in queue {
+                let Ok(payload) = serde_json::to_string(&file) else {
+                    break;
+                };
+                if writeln!(input, "{payload}").is_err() {
                     break;
                 }
-                let Ok(answer) = answers.recv_timeout(Duration::from_secs(5)) else {
+                let Ok(answer) = answers.recv_timeout(timeout) else {
                     break;
                 };
                 let _ = reply.send(answer);
@@ -106,10 +105,13 @@ impl Agent {
     // A missing receiver means the request was never sent. Once submitted,
     // a mutation must not be replayed after a lost response.
     pub(super) fn request(&self, request: Value) -> Option<std::io::Result<Value>> {
+        self.request_timeout(request, Duration::from_secs(5))
+    }
+    fn request_timeout(&self, request: Value, timeout: Duration) -> Option<std::io::Result<Value>> {
         let (reply, rx) = mpsc::channel();
-        self.requests.send((request, reply)).ok()?;
+        self.requests.send((request, reply, timeout)).ok()?;
         Some(
-            rx.recv_timeout(Duration::from_secs(5))
+            rx.recv_timeout(timeout)
                 .map_err(|_| std::io::Error::other("WSL не подтвердил операцию"))
                 .and_then(|v| {
                     if let Some(err) = v["error"].as_str() {
@@ -125,6 +127,45 @@ impl Agent {
             .ok()?
             .as_str()
             .map(str::to_owned)
+    }
+    /// Read a workspace-relative file (used by the embedded PHP engine).
+    pub(super) fn read_relative(&self, relative: &str) -> Option<String> {
+        self.request(json!(relative))?
+            .ok()?
+            .as_str()
+            .map(str::to_owned)
+    }
+    /// Workspace-relative PHP files listed inside WSL.
+    pub(super) fn list_php_files(&self) -> Option<Vec<String>> {
+        let reply = self
+            .request_timeout(json!({"op": "list"}), Duration::from_secs(30))?
+            .ok()?;
+        Some(
+            reply
+                .as_array()?
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_owned))
+                .collect(),
+        )
+    }
+    /// `(exists, is_dir)` for a project path inside WSL.
+    pub(super) fn stat(&self, file: &Path) -> Option<std::io::Result<(bool, bool)>> {
+        let rel = self.rel(file)?;
+        self.request(json!({"op":"stat","path":rel})).map(|reply| {
+            let value = reply?;
+            Ok((
+                value["exists"].as_bool().unwrap_or(false),
+                value["dir"].as_bool().unwrap_or(false),
+            ))
+        })
+    }
+    /// Send an arbitrary agent operation and turn transport failures into I/O
+    /// errors.
+    pub(super) fn operation(&self, request: Value) -> std::io::Result<Value> {
+        match self.request(request) {
+            Some(result) => result,
+            None => Err(std::io::Error::other("Агент WSL недоступен")),
+        }
     }
     pub(super) fn tree(&self, expanded: &HashSet<PathBuf>) -> Option<Vec<workspace::Entry>> {
         let names = expanded
@@ -222,6 +263,23 @@ mod tests {
             agent.read(&d.path().join("new.php")).as_deref(),
             Some("two")
         );
+    }
+    #[test]
+    fn agent_lists_filtered_php_files() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::create_dir_all(dir.path().join("vendor/lib")).unwrap();
+        std::fs::write(dir.path().join("src/A.php"), "<?php").unwrap();
+        std::fs::write(dir.path().join("src/.hidden.php"), "<?php").unwrap();
+        std::fs::write(dir.path().join("vendor/lib/Vendor.php"), "<?php").unwrap();
+        std::fs::write(dir.path().join("src/readme.txt"), "text").unwrap();
+        let (send, _) = smol::channel::bounded(4);
+        let agent = Agent::spawn(dir.path().into(), send);
+        assert_eq!(
+            agent.list_php_files().as_deref(),
+            Some(["src/A.php".to_string()].as_slice())
+        );
+        assert_eq!(agent.read_relative("src/A.php").as_deref(), Some("<?php"));
     }
     #[test]
     fn agent_preserves_crlf_and_reports_new_files() {

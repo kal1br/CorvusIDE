@@ -104,6 +104,38 @@ def entries(expanded):
     return tree(root)
 
 
+def list_files():
+    """Return workspace-relative PHP candidates for the embedded engine."""
+    result = []
+    limit = 50000
+    ignored_dirs = {
+        ".git", "vendor", "node_modules", "target", "dist",
+        ".idea", "build", ".cache", "__pycache__",
+    }
+    sensitive = {"id_rsa", "id_ed25519", "credentials.json", "auth.json"}
+    extensions = (".php", ".phtml", ".php3", ".php4", ".php5")
+    for parent, dirs, files in os.walk(root):
+        dirs[:] = sorted(
+            name for name in dirs
+            if not name.startswith(".")
+            and name not in ignored_dirs
+            and not os.path.islink(os.path.join(parent, name))
+        )
+        for name in sorted(files):
+            lower = name.lower()
+            if name.startswith(".") or lower in sensitive or lower.endswith((".pem", ".key")):
+                continue
+            if not lower.endswith(extensions):
+                continue
+            path = os.path.join(parent, name)
+            if os.path.islink(path) or not os.path.isfile(path):
+                continue
+            result.append(os.path.relpath(path, root).replace(os.sep, "/"))
+            if len(result) >= limit:
+                return result
+    return result
+
+
 def save(path, expected, text):
     import tempfile
     import stat
@@ -151,7 +183,11 @@ def dispatch(line):
         return child_status(request["parent"])
     if op == "tree":
         return entries({safe(name) for name in request["expanded"] if name})
+    if op == "list":
+        return list_files()
     path = safe(request["path"])
+    if op == "stat":
+        return {"exists": os.path.lexists(path), "dir": os.path.isdir(path), "file": os.path.isfile(path)}
     if op == "save":
         return save(path, request["expected"], request["text"])
     if op == "file":

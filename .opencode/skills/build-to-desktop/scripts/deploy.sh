@@ -69,12 +69,8 @@ export GPUI_SHADERS_DIR="$shader_dir"
 echo "==> shaders: $shader_dir"
 
 echo "==> building CorvusIDE ($PROFILE, $TARGET)"
-python3 scripts/portable/pack.py
-export CORVUS_TOOLS_MANIFEST="$ROOT_DIR/target/portable/manifest.json"
 export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS="-C target-feature=+crt-static"
 cargo xwin build -p corvus-ide --release --target "$TARGET"
-python3 scripts/portable/pack.py "$ROOT_DIR/$EXE"
-EXE=target/portable/CorvusIDE.exe
 
 # The desktop belongs to Windows; resolve it through WSL. An explicit override
 # wins, then the conventional WSL path, then %USERPROFILE% via cmd.exe.

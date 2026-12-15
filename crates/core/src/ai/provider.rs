@@ -59,7 +59,7 @@ pub enum ProviderKind {
 }
 
 /// Runtime configuration shared by every provider.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AiConfig {
     pub kind: ProviderKind,
     pub base_url: String,
@@ -90,6 +90,8 @@ impl AiConfig {
     /// * `IDE_AI_BASE_URL`
     /// * `IDE_AI_MODEL`
     /// * `IDE_AI_API_KEY`
+    /// * `IDE_AI_MAX_TOKENS`
+    /// * `IDE_AI_TEMPERATURE`
     pub fn from_env() -> Self {
         let mut cfg = Self::default();
         if let Ok(kind) = std::env::var("IDE_AI_KIND") {
@@ -106,6 +108,18 @@ impl AiConfig {
         }
         if let Ok(key) = std::env::var("IDE_AI_API_KEY") {
             cfg.api_key = Some(key);
+        }
+        if let Ok(tokens) = std::env::var("IDE_AI_MAX_TOKENS")
+            && let Ok(tokens) = tokens.trim().parse::<u32>()
+            && tokens > 0
+        {
+            cfg.max_tokens = tokens;
+        }
+        if let Ok(temperature) = std::env::var("IDE_AI_TEMPERATURE")
+            && let Ok(temperature) = temperature.trim().parse::<f32>()
+            && temperature.is_finite()
+        {
+            cfg.temperature = temperature.clamp(0.0, 2.0);
         }
         cfg
     }

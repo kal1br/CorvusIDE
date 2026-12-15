@@ -4,6 +4,8 @@
 //! implementation exists so the provider abstraction is demonstrably not tied
 //! to the OpenAI shape.
 
+use std::time::Duration;
+
 use reqwest::blocking::Client;
 use serde_json::{Value, json};
 
@@ -33,6 +35,15 @@ impl OllamaModel {
             max_tokens,
             temperature,
         }
+    }
+
+    /// Replace the HTTP client with one that times out after `timeout`.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.http = Client::builder()
+            .timeout(timeout)
+            .build()
+            .unwrap_or_else(|_| Client::new());
+        self
     }
 
     fn endpoint(&self) -> String {

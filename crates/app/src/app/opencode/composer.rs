@@ -120,7 +120,7 @@ impl IdeApp {
             self.oc_choose(item, w, c);
             return;
         }
-        if p.input.read(c).value().trim().is_empty() {
+        if !p.has_prompt(c) {
             return;
         }
         if p.composer.preparing || p.composer.reviewing || p.client.busy == Some(Pending::Prompt) {
@@ -312,9 +312,16 @@ impl IdeApp {
         let hits = matches(&p.client.messages, &field.read(c).value());
         let index = hits.iter().position(|i| Some(*i) == p.selected);
         let mut row = h_flex()
+            .flex_shrink_0()
+            .py_1()
             .px_2()
             .gap_1()
-            .child(div().flex_1().child(Input::new(field).small()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(Input::new(field).small()),
+            )
             .child(div().text_xs().child(format!(
                 "{} / {}",
                 index.map_or(0, |n| n + 1),
@@ -427,6 +434,8 @@ mod tests {
     fn unicode_search_and_attachments() {
         let messages = [
             Message {
+                expanded: false,
+                elapsed: None,
                 stamp: None,
                 agent_name: None,
                 role: Role::User,
@@ -434,6 +443,8 @@ mod tests {
                 attachments: vec!["main.go".into()],
             },
             Message {
+                expanded: false,
+                elapsed: None,
                 stamp: None,
                 agent_name: None,
                 role: Role::Tool("id".into()),

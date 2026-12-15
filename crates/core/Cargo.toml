@@ -11,3 +11,6 @@ serde_json.workspace = true
 thiserror.workspace = true
 url.workspace = true
 reqwest.workspace = true
+lsp-types = "0.97"
+tree-sitter = "0.27"
+tree-sitter-php = "0.24"

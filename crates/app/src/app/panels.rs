@@ -74,13 +74,14 @@ pub(super) struct Layout {
     pub left: f32,
     pub chat: f32,
     pub terminal: f32,
+    pub terminal_width: f32,
     side_budget: f32,
     max_terminal: f32,
 }
 
 impl Layout {
     fn fit(width: f32, height: f32, left: Option<f32>, chat: Option<f32>, terminal: f32) -> Self {
-        let available = (width - ACTIVITY_WIDTH).max(0.);
+        let available = (width - 2. * ACTIVITY_WIDTH).max(0.);
         let min_left = if left.is_some() { MIN_LEFT } else { 0. };
         let min_chat = if chat.is_some() { MIN_CHAT } else { 0. };
         // At narrow widths give the editor at least a quarter of the workspace.
@@ -92,11 +93,13 @@ impl Layout {
         };
         let chat = chat.unwrap_or(0.).max(min_chat).min(side_budget - min_left);
         let left = left.unwrap_or(0.).max(min_left).min(side_budget - chat);
-        // Reserve room for the title/status bars, editor and chat composer.
-        let max_terminal = (height - if chat > 0. { 360. } else { 220. }).max(height * 0.32);
+        // Reserve room for the title/status bars, and editor.
+        let max_terminal = (height - 220.).max(height * 0.32);
         Self {
             left,
             chat,
+            // The terminal spans the left strip, sidebar and editor.
+            terminal_width: (width - ACTIVITY_WIDTH - chat).max(0.),
             terminal: terminal.max(MIN_TERMINAL).min(max_terminal),
             side_budget,
             max_terminal,
@@ -213,29 +216,32 @@ mod tests {
         assert_eq!(layout.left, 300.);
         assert_eq!(layout.chat, 412.);
         assert_eq!(layout.terminal, 320.);
+        assert_eq!(layout.terminal_width, 1400. - ACTIVITY_WIDTH - layout.chat);
         assert_eq!(layout.limit(Panel::Files, -10.), MIN_LEFT);
         assert_eq!(layout.limit(Panel::Chat, 10.), MIN_CHAT);
         assert_eq!(layout.limit(Panel::Terminal, 0.), MIN_TERMINAL);
-        let space = 1400. - ACTIVITY_WIDTH - MIN_EDITOR;
+        let space = 1400. - 2. * ACTIVITY_WIDTH - MIN_EDITOR;
         assert_eq!(layout.limit(Panel::Results, 1500.), space - layout.chat);
         assert_eq!(layout.limit(Panel::Chat, 1500.), space - layout.left);
-        assert_eq!(layout.limit(Panel::Terminal, 1500.), 540.);
+        assert_eq!(layout.limit(Panel::Terminal, 1500.), 680.);
         let hidden = Layout::fit(1400., 900., None, None, 1500.);
         assert_eq!(hidden.left + hidden.chat, 0.);
-        assert!(hidden.terminal > layout.max_terminal);
+        assert_eq!(hidden.terminal_width, 1400. - ACTIVITY_WIDTH);
+        assert_eq!(hidden.terminal, layout.max_terminal);
     }
 
     #[test]
     fn narrow_windows_keep_all_three_panels_inside_the_viewport() {
-        for width in [44., 360., 640., 800., 1024., 1920.] {
+        for width in [44., 88., 360., 640., 800., 1024., 1920.] {
             for left in [None, Some(900.)] {
                 for chat in [None, Some(1000.)] {
                     let layout = Layout::fit(width, 420., left, chat, 800.);
                     assert!(layout.left >= 0. && layout.chat >= 0.);
-                    let remaining = width - ACTIVITY_WIDTH - layout.left - layout.chat;
-                    assert!(remaining + 0.01 >= MIN_EDITOR.min((width - ACTIVITY_WIDTH) * 0.25));
+                    let available = (width - 2. * ACTIVITY_WIDTH).max(0.);
+                    let remaining = available - layout.left - layout.chat;
+                    assert!(remaining + 0.01 >= MIN_EDITOR.min(available * 0.25));
                     assert!(layout.terminal < 420.);
-                    if width > 44. {
+                    if available > 0. {
                         assert_eq!(layout.left > 0., left.is_some());
                         assert_eq!(layout.chat > 0., chat.is_some());
                     }

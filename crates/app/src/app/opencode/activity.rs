@@ -81,8 +81,8 @@ impl Agent {
                 let Some(id) = update["toolCallId"].as_str() else {
                     return;
                 };
-                let step = if let Some(i) = self.steps.iter().position(|s| s.id == id) {
-                    &mut self.steps[i]
+                let index = if let Some(i) = self.steps.iter().position(|s| s.id == id) {
+                    i
                 } else {
                     let Some(title) = update["title"].as_str() else {
                         return;
@@ -95,9 +95,11 @@ impl Agent {
                         title: compact(title, 160),
                         ..Default::default()
                     });
-                    self.steps.last_mut().unwrap()
+                    self.steps.len() - 1
                 };
-                if let Some(status) = update["status"].as_str() {
+                if let Some(status) = update["status"].as_str()
+                    && let Some(step) = self.steps.get_mut(index)
+                {
                     step.status = status.into();
                 }
             }
@@ -377,6 +379,8 @@ impl Activity {
                     m.text = text;
                 } else {
                     messages.push(Message {
+                        expanded: false,
+                        elapsed: None,
                         stamp: None,
                         agent_name: None,
                         role,

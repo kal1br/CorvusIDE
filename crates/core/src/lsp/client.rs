@@ -10,13 +10,13 @@
 //!   generic response so servers such as `gopls` do not stall.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     io::{BufRead, BufReader, BufWriter, Write},
     path::Path,
     process::{Child, Command, Stdio},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering},
         mpsc::{self, Sender},
     },
     time::Duration,
@@ -31,6 +31,20 @@ use crate::error::{Error, Result};
 use super::framing::{encode_message, read_message};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// How many recent stderr lines are kept for error reports.
+const STDERR_KEEP: usize = 40;
+
+/// A server-initiated request that the application must handle itself.
+///
+/// Today only `workspace/applyEdit` is queued: the reader thread must not block
+/// on the UI, and the server expects a `{applied: ...}` reply through
+/// [`LspClient::respond`].
+#[derive(Debug, Clone)]
+pub struct ServerRequest {
+    pub id: i64,
+    pub method: String,
+    pub params: Value,
+}
 
 /// How the server wants document changes delivered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,6 +94,14 @@ struct Inner {
     outbound: Sender<Vec<u8>>,
     pending: Arc<Mutex<HashMap<i64, Sender<Value>>>>,
     diagnostics: Arc<Mutex<Diagnostics>>,
+    /// Last stderr lines, kept for attaching a reason to failed requests/crashes.
+    stderr_recent: Arc<Mutex<VecDeque<String>>>,
+    /// Stderr lines not yet drained into the application's `lsp.log`.
+    stderr_pending: Arc<Mutex<VecDeque<String>>>,
+    /// Server requests that need application handling (`workspace/applyEdit`).
+    server_requests: Arc<Mutex<VecDeque<ServerRequest>>>,
+    /// Incremented whenever the server asks the client to apply an edit.
+    apply_generation: Arc<AtomicU64>,
     next_id: AtomicI64,
     alive: Arc<AtomicBool>,
     sync_kind: AtomicU8,
@@ -100,8 +122,8 @@ impl LspClient {
     /// project launches `wsl.exe` with a Linux working directory and execs
     /// `gopls`, so there is no Windows-side working directory.
     pub fn spawn_command(mut command: Command) -> Result<Self> {
-        // The IDE is a GUI app; console children such as `wsl.exe`, `gopls`
-        // or `phpactor` must not open a terminal window on Windows.
+        // The IDE is a GUI app; console children such as `wsl.exe` or `gopls`
+        // must not open a terminal window on Windows.
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -144,12 +166,18 @@ impl LspClient {
 
         let pending: Arc<Mutex<HashMap<i64, Sender<Value>>>> = Arc::new(Mutex::new(HashMap::new()));
         let diagnostics = Arc::new(Mutex::new(Diagnostics::default()));
+        let stderr_recent = Arc::new(Mutex::new(VecDeque::new()));
+        let stderr_pending = Arc::new(Mutex::new(VecDeque::new()));
+        let server_requests = Arc::new(Mutex::new(VecDeque::new()));
+        let apply_generation = Arc::new(AtomicU64::new(0));
 
         // Reader thread. It also needs the outbound channel to answer
         // server-initiated requests.
         let reader_pending = pending.clone();
         let reader_diagnostics = diagnostics.clone();
         let reader_outbound = out_tx.clone();
+        let reader_requests = server_requests.clone();
+        let reader_apply = apply_generation.clone();
         let alive = Arc::new(AtomicBool::new(true));
         let reader_alive = alive.clone();
         std::thread::Builder::new()
@@ -160,11 +188,16 @@ impl LspClient {
                     reader_pending,
                     reader_diagnostics,
                     reader_outbound,
+                    reader_requests,
+                    reader_apply,
                     reader_alive,
                 );
             })?;
 
-        // Forward server logs to stderr so they show up in the terminal.
+        // Keep recent stderr lines for error reports and forward them so they
+        // still show up in a terminal during development.
+        let recent_stderr = stderr_recent.clone();
+        let pending_stderr = stderr_pending.clone();
         std::thread::Builder::new()
             .name("lsp-stderr".into())
             .spawn(move || {
@@ -173,6 +206,19 @@ impl LspClient {
                     .map_while(std::result::Result::ok)
                 {
                     eprintln!("[lsp] {line}");
+                    let line: String = line.chars().take(500).collect();
+                    if let Ok(mut recent) = recent_stderr.lock() {
+                        if recent.len() == STDERR_KEEP {
+                            recent.pop_front();
+                        }
+                        recent.push_back(line.clone());
+                    }
+                    if let Ok(mut pending) = pending_stderr.lock() {
+                        if pending.len() >= 200 {
+                            pending.pop_front();
+                        }
+                        pending.push_back(line);
+                    }
                 }
             })?;
 
@@ -182,12 +228,81 @@ impl LspClient {
                 outbound: out_tx,
                 pending,
                 diagnostics,
+                stderr_recent,
+                stderr_pending,
+                server_requests,
+                apply_generation,
                 next_id: AtomicI64::new(1),
                 alive,
                 formatting: AtomicBool::new(false),
                 sync_kind: AtomicU8::new(SyncKind::Full as u8),
             }),
         })
+    }
+
+    /// Most recent stderr lines (oldest first), for failure reasons.
+    pub fn stderr_tail(&self, max: usize) -> Vec<String> {
+        let recent = self
+            .inner
+            .stderr_recent
+            .lock()
+            .expect("stderr mutex poisoned");
+        let skip = recent.len().saturating_sub(max);
+        recent.iter().skip(skip).cloned().collect()
+    }
+
+    /// Drain stderr lines not yet written to the application log.
+    pub fn take_log_lines(&self) -> Vec<String> {
+        let mut pending = self
+            .inner
+            .stderr_pending
+            .lock()
+            .expect("stderr mutex poisoned");
+        std::mem::take(&mut *pending).into_iter().collect()
+    }
+
+    /// Server-initiated requests queued by the reader thread. The caller must
+    /// answer each one with [`Self::respond`] (or [`Self::respond_error`]).
+    pub fn take_server_requests(&self) -> Vec<ServerRequest> {
+        let mut queue = self
+            .inner
+            .server_requests
+            .lock()
+            .expect("server requests mutex poisoned");
+        std::mem::take(&mut *queue).into_iter().collect()
+    }
+
+    /// Send a response to a previously queued server request.
+    pub fn respond(&self, id: i64, result: Value) -> Result<()> {
+        self.send(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+    }
+
+    /// Send a JSON-RPC error response to a queued server request.
+    pub fn respond_error(&self, id: i64, message: &str) -> Result<()> {
+        self.send(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32603, "message": message }
+        }))
+    }
+
+    /// How many `workspace/applyEdit` requests the server has sent so far.
+    pub fn apply_edit_generation(&self) -> u64 {
+        self.inner.apply_generation.load(Ordering::SeqCst)
+    }
+
+    /// Invoke a server command (`workspace/executeCommand`).
+    pub fn execute_command(&self, command: &str, arguments: Option<&[Value]>) -> Result<Value> {
+        let params = match arguments {
+            Some(arguments) => json!({ "command": command, "arguments": arguments }),
+            None => json!({ "command": command }),
+        };
+        self.request_value("workspace/executeCommand", params)
+    }
+
+    /// Resolve a code action carrying `data` (`codeAction/resolve`).
+    pub fn resolve_code_action(&self, action: &Value) -> Result<Value> {
+        self.request_value("codeAction/resolve", action.clone())
     }
 
     /// `false` once the server's stdout has closed (the process exited or
@@ -208,7 +323,6 @@ impl LspClient {
     /// Run the `initialize` / `initialized` handshake and return the server
     /// capabilities.
     pub fn initialize(&self, root: &Path) -> Result<Value> {
-        // Phpactor keys its index by the literal path, including any trailing slash.
         let root_uri = Url::from_file_path(root)
             .map_err(|_| Error::Protocol(format!("invalid root path: {}", root.display())))?
             .to_string();
@@ -226,7 +340,11 @@ impl LspClient {
             "capabilities": {
                 "textDocument": {
                     "inlayHint": {"dynamicRegistration":false},
-                    "codeAction": {"codeActionLiteralSupport":{"codeActionKind":{"valueSet":["quickfix","refactor","source.organizeImports","source.fixAll"]}}},
+                    "codeAction": {
+                        "codeActionLiteralSupport":{"codeActionKind":{"valueSet":["quickfix","refactor","source.organizeImports","source.fixAll"]}},
+                        "dataSupport": true,
+                        "resolveSupport": {"properties": ["edit", "command"]}
+                    },
                     "synchronization": { "dynamicRegistration": false },
                     "completion": {
                         "completionItem": {
@@ -241,7 +359,18 @@ impl LspClient {
                     "rename": { "dynamicRegistration": false },
                     "publishDiagnostics": { "relatedInformation": true }
                 },
-                "workspace": { "workspaceFolders": true, "workspaceEdit": { "documentChanges": true } }
+                "workspace": {
+                    "workspaceFolders": true,
+                    "applyEdit": true,
+                    "workspaceEdit": {
+                        "documentChanges": true,
+                        "resourceOperations": ["create", "rename", "delete"],
+                        "failureHandling": "abort"
+                    },
+                    "executeCommand": { "dynamicRegistration": false },
+                    "configuration": true,
+                    "didChangeConfiguration": { "dynamicRegistration": false }
+                }
             }
         });
 
@@ -509,6 +638,8 @@ fn reader_loop(
     pending: Arc<Mutex<HashMap<i64, Sender<Value>>>>,
     diagnostics: Arc<Mutex<Diagnostics>>,
     outbound: Sender<Vec<u8>>,
+    server_requests: Arc<Mutex<VecDeque<ServerRequest>>>,
+    apply_generation: Arc<AtomicU64>,
     alive: Arc<AtomicBool>,
 ) {
     let mut reader = BufReader::new(stdout);
@@ -529,6 +660,28 @@ fn reader_loop(
         }
 
         if let Some(id) = message.get("id").and_then(Value::as_i64) {
+            let method = message
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            if method == "workspace/applyEdit" {
+                // Application edits must go through `edits::prepare` and the
+                // UI buffers, so queue the request instead of answering here.
+                apply_generation.fetch_add(1, Ordering::SeqCst);
+                let request = ServerRequest {
+                    id,
+                    method,
+                    params: message.get("params").cloned().unwrap_or(Value::Null),
+                };
+                if let Ok(mut queue) = server_requests.lock() {
+                    if queue.len() >= 64 {
+                        queue.pop_front();
+                    }
+                    queue.push_back(request);
+                }
+                continue;
+            }
             // Server-initiated request: answer generically.
             let result = answer_server_request(&message);
             let reply = json!({ "jsonrpc": "2.0", "id": id, "result": result });
@@ -582,8 +735,8 @@ fn answer_server_request(message: &Value) -> Value {
 
 impl Drop for Inner {
     fn drop(&mut self) {
-        // Ask the server to exit before killing the transport. Some servers
-        // (phpactor) do not exit on EOF, and killing `wsl.exe` on Windows does
+        // Ask the server to exit before killing the transport. Long-lived
+        // servers may not exit on EOF, and killing `wsl.exe` on Windows does
         // not propagate to the Linux process inside the distribution.
         let shutdown = json!({
             "jsonrpc": "2.0",

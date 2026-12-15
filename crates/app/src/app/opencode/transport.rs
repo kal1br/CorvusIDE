@@ -13,6 +13,25 @@ use std::{
 
 pub type Events = smol::channel::Receiver<Result<Value, String>>;
 
+pub(crate) fn local_executable() -> Option<std::path::PathBuf> {
+    let exe = if cfg!(windows) {
+        "opencode.exe"
+    } else {
+        "opencode"
+    };
+    std::env::var_os("CORVUS_OPENCODE")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+                .map(|home| {
+                    std::path::PathBuf::from(home)
+                        .join(".opencode/bin")
+                        .join(exe)
+                })
+                .filter(|p| p.is_file())
+        })
+        .or_else(|| corvus_core::project::find_in_path(exe))
+}
 pub fn launch(root: &Path, map: Option<&WslPathMap>) -> Result<(String, Command), String> {
     let (cwd, mut command) = if let Some(map) = map {
         let cwd = map
@@ -25,44 +44,22 @@ pub fn launch(root: &Path, map: Option<&WslPathMap>) -> Result<(String, Command)
             r#"export PATH="$HOME/.opencode/bin:$HOME/.local/bin:$HOME/.config/composer/vendor/bin:"#,
             r#"$HOME/.config/herd-lite/bin:$HOME/go/bin:$HOME/.local/go/bin:$PATH"; exec "$1" acp"#
         );
-        if crate::portable::dir("opencode").is_some() {
-            command = crate::workspace::wsl_command(map, &cwd, &exe);
-            command.arg("acp");
-        } else {
-            command.current_dir("C:\\").args([
-                "-d",
-                &map.distro,
-                "--cd",
-                &cwd,
-                "--exec",
-                "/bin/sh",
-                "-c",
-                script,
-                "corvus",
-                &exe,
-            ]);
-        }
+        command.current_dir("C:\\").args([
+            "-d",
+            &map.distro,
+            "--cd",
+            &cwd,
+            "--exec",
+            "/bin/sh",
+            "-c",
+            script,
+            "corvus",
+            &exe,
+        ]);
         (cwd, command)
     } else {
-        let exe = if cfg!(windows) {
-            "opencode.exe"
-        } else {
-            "opencode"
-        };
-        let path = std::env::var_os("CORVUS_OPENCODE")
-            .map(std::path::PathBuf::from)
-            .or_else(|| crate::portable::dir("opencode").map(|d| d.join(exe)))
-            .or_else(|| {
-                std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-                    .map(|home| {
-                        std::path::PathBuf::from(home)
-                            .join(".opencode/bin")
-                            .join(exe)
-                    })
-                    .filter(|p| p.is_file())
-            })
-            .or_else(|| corvus_core::project::find_in_path(exe))
-            .ok_or("OpenCode не найден. Укажите путь к CLI в CORVUS_OPENCODE")?;
+        let path =
+            local_executable().ok_or("OpenCode не найден. Укажите путь к CLI в CORVUS_OPENCODE")?;
         let mut command = Command::new(path);
         command.arg("acp").current_dir(root);
         (root.display().to_string(), command)
@@ -90,8 +87,12 @@ pub fn start(mut command: Command) -> (mpsc::Sender<Value>, Events) {
                 return;
             }
         };
-        let stdout = child.stdout.take().unwrap();
-        let mut stdin = child.stdin.take().unwrap();
+        let (Some(stdout), Some(mut stdin)) = (child.stdout.take(), child.stdin.take()) else {
+            let _ = events.send_blocking(Err("Не удалось открыть потоки OpenCode".into()));
+            let _ = child.kill();
+            let _ = child.wait();
+            return;
+        };
         let reader = events.clone();
         thread::spawn(move || {
             for line in BufReader::new(stdout).lines() {

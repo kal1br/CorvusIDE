@@ -11,6 +11,7 @@ enum Kind {
     View,
     Config,
     Route,
+    Env,
 }
 #[derive(Clone)]
 struct Entry {
@@ -50,6 +51,7 @@ fn context(prefix: &str) -> Option<(Kind, &str)> {
             "view" | "include" | "includeIf" | "extends" | "component" => Kind::View,
             "route" | "to_route" => Kind::Route,
             "config" => Kind::Config,
+            "env" => Kind::Env,
             _ => return None,
         },
         key,
@@ -96,6 +98,28 @@ fn parse_file(path: &str, text: &str, entries: &mut Vec<Entry>) {
 impl Laravel {
     pub fn build(root: &Path, files: &[String]) -> Self {
         let mut entries = vec![];
+        // Index only names declared by the sample file, never read the live .env.
+        let sample = root.join(".env.example");
+        if std::fs::symlink_metadata(&sample).is_ok_and(|m| m.is_file() && m.len() < 1024 * 1024)
+            && let Ok(text) = std::fs::read_to_string(sample)
+        {
+            for (line, s) in text.lines().enumerate() {
+                if let Some((key, _)) = s.split_once('=')
+                    && !key.trim().is_empty()
+                    && key
+                        .trim()
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    entries.push(Entry {
+                        kind: Kind::Env,
+                        path: ".env.example".into(),
+                        key: key.trim().into(),
+                        line: line as u32,
+                    });
+                }
+            }
+        }
         for path in files {
             if let Some(view) = path
                 .strip_prefix("resources/views/")
@@ -129,6 +153,21 @@ impl Laravel {
         }
     }
     pub fn lookup(&self, line: &str) -> Option<(String, u32)> {
+        if let Some((_, tag)) = line.split_once("<x-") {
+            let name = tag
+                .split(|c: char| c.is_whitespace() || c == '/' || c == '>')
+                .next()?;
+            let key = format!("components.{name}");
+            if let Some(e) = self
+                .0
+                .read()
+                .ok()?
+                .iter()
+                .find(|e| e.kind == Kind::View && e.key == key)
+            {
+                return Some((e.path.clone(), e.line));
+            }
+        }
         for (i, c) in line.char_indices() {
             if matches!(c, '\'' | '"')
                 && let Some((kind, _)) = context(&line[..i + 1])
@@ -179,6 +218,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let r = d.path();
         for (path, text) in [
+            (".env.example", "APP_NAME=secret\n#IGNORE=no"),
             ("routes/web.php", "Route::get('/')->name('home');"),
             (
                 "config/app.php",
@@ -194,8 +234,16 @@ mod tests {
                 "routes/web.php".into(),
                 "config/app.php".into(),
                 "resources/views/posts/index.blade.php".into(),
+                "resources/views/components/ui/button.blade.php".into(),
             ],
         );
+        assert_eq!(
+            db.lookup("<x-ui.button />").unwrap().0,
+            "resources/views/components/ui/button.blade.php"
+        );
+        let vars = db.completions("env('", Position::default());
+        assert_eq!(vars.len(), 1);
+        assert_eq!(vars[0].label, "APP_NAME");
         assert_eq!(
             db.lookup("{{ route('home') }}").unwrap().0,
             "routes/web.php"

@@ -1,5 +1,6 @@
 //! Per-user preferences and the last ten project sessions. Never serialize buffer text.
 use super::{IdeApp, Position, TabSize, find_source_file, workspace, write_atomic};
+use corvus_core::ai::{AiConfig, ProviderKind};
 use gpui_kit::{
     component::{
         Sizable,
@@ -16,6 +17,8 @@ use std::{
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 struct Tab {
+    #[serde(default)]
+    pinned: bool,
     path: PathBuf,
     line: u32,
     column: u32,
@@ -32,33 +35,125 @@ struct Project {
     opencode_visible: bool,
 }
 
+/// AI settings saved from the settings window. `configured` distinguishes
+/// "never configured in the UI" (fall back to `IDE_AI_*`) from an explicit
+/// configuration, which may deliberately leave the endpoint/model empty to
+/// disable the built-in AI.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub(super) struct AiPreferences {
+    pub provider: ProviderKind,
+    pub base_url: String,
+    pub model: String,
+    pub api_key: String,
+    pub max_tokens: u32,
+    pub temperature: f32,
+    pub configured: bool,
+}
+
+impl Default for AiPreferences {
+    fn default() -> Self {
+        Self {
+            provider: ProviderKind::OpenAiCompatible,
+            base_url: String::new(),
+            model: String::new(),
+            api_key: String::new(),
+            max_tokens: 256,
+            temperature: 0.2,
+            configured: false,
+        }
+    }
+}
+
+impl AiPreferences {
+    /// Build a runtime config, or `None` when the saved settings leave the
+    /// endpoint or model empty.
+    pub(super) fn config(&self) -> Option<AiConfig> {
+        let base_url = self.base_url.trim();
+        let model = self.model.trim();
+        if !self.configured || base_url.is_empty() || model.is_empty() {
+            return None;
+        }
+        let api_key = self.api_key.trim();
+        Some(AiConfig {
+            kind: self.provider,
+            base_url: base_url.to_string(),
+            model: model.to_string(),
+            api_key: (!api_key.is_empty()).then(|| api_key.to_string()),
+            max_tokens: if self.max_tokens == 0 {
+                256
+            } else {
+                self.max_tokens
+            },
+            temperature: self.temperature.clamp(0.0, 2.0),
+        })
+    }
+}
+
+/// UI settings win over environment variables. With no saved AI section the
+/// legacy `IDE_AI_*` path is kept; with neither source AI stays disabled.
+pub(super) fn resolve_ai_config(prefs: &AiPreferences, env: Option<AiConfig>) -> Option<AiConfig> {
+    if prefs.configured {
+        prefs.config()
+    } else {
+        env
+    }
+}
+
+/// The legacy environment configuration, enabled only when at least one
+/// `IDE_AI_*` endpoint variable is present.
+pub(super) fn env_ai_config() -> Option<AiConfig> {
+    ["IDE_AI_MODEL", "IDE_AI_BASE_URL", "IDE_AI_API_KEY"]
+        .iter()
+        .any(|key| std::env::var_os(key).is_some())
+        .then(AiConfig::from_env)
+}
+
+pub(super) fn current_ai_config(prefs: &AiPreferences) -> Option<AiConfig> {
+    resolve_ai_config(prefs, env_ai_config())
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub(super) struct Preferences {
+    pub light: bool,
+    pub font_size: u8,
+    pub font: String,
+    pub autosave: bool,
+    pub history: bool,
+    pub shortcuts: [String; 9],
     pub restore: bool,
     pub wrap: bool,
     pub numbers: bool,
     pub guides: bool,
     pub two_spaces: bool,
     pub panels: super::panels::Sizes,
+    pub ai: AiPreferences,
     recent: Vec<Project>,
 }
 
 impl Default for Preferences {
     fn default() -> Self {
         Self {
+            light: false,
+            font_size: 13,
+            font: String::new(),
+            autosave: false,
+            history: false,
+            shortcuts: Default::default(),
             restore: true,
             wrap: false,
             numbers: true,
             guides: true,
             two_spaces: false,
             panels: Default::default(),
+            ai: AiPreferences::default(),
             recent: Vec::new(),
         }
     }
 }
 
-pub(super) fn config_path() -> Option<PathBuf> {
+pub(super) fn config_dir() -> Option<PathBuf> {
     let base = if cfg!(windows) {
         std::env::var_os("APPDATA").map(PathBuf::from)
     } else {
@@ -66,10 +161,37 @@ pub(super) fn config_path() -> Option<PathBuf> {
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".config")))
     };
-    base.map(|path| path.join("CorvusIDE").join("session.json"))
+    base.map(|path| path.join("CorvusIDE"))
+}
+
+pub(super) fn config_path() -> Option<PathBuf> {
+    config_dir().map(|path| path.join("session.json"))
 }
 
 impl Preferences {
+    pub fn appearance(&self, cx: &mut App) {
+        use gpui_kit::component::theme::{Theme, ThemeMode};
+        Theme::change(
+            if self.light {
+                ThemeMode::Light
+            } else {
+                ThemeMode::Dark
+            },
+            None,
+            cx,
+        );
+        Theme::update(cx, |t| {
+            if !self.light {
+                t.highlight_theme = crate::palette::islands_dark();
+            }
+            t.mono_font_size = px(self.font_size.clamp(10, 28) as f32);
+            if !self.font.is_empty() {
+                t.mono_font_family = self.font.clone().into();
+            }
+        });
+        cx.refresh_windows();
+    }
+
     pub fn load() -> Self {
         config_path()
             .and_then(|path| fs::read(path).ok())
@@ -93,7 +215,9 @@ impl Preferences {
 
     fn write(&self) -> io::Result<()> {
         let path = config_path().ok_or_else(|| io::Error::other("Не найдена папка настроек"))?;
-        fs::create_dir_all(path.parent().unwrap())?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
         write_atomic(&path, &serde_json::to_string_pretty(self)?)
     }
 
@@ -115,6 +239,7 @@ fn read_tabs(
         .filter(|p| p.is_file())
     {
         vec![Tab {
+            pinned: false,
             path: file,
             line: 0,
             column: 0,
@@ -125,6 +250,7 @@ fn read_tabs(
         find_source_file(root, if workspace::is_wsl_unc(root) { 1 } else { 4 })
             .into_iter()
             .map(|path| Tab {
+                pinned: false,
                 path,
                 line: 0,
                 column: 0,
@@ -153,6 +279,7 @@ impl IdeApp {
                 .map(|b| {
                     let pos = b.editor.read(cx).cursor_position();
                     Tab {
+                        pinned: self.tools.pinned.contains(&b.id),
                         path: b.path.clone(),
                         line: pos.line,
                         column: pos.character,
@@ -229,12 +356,14 @@ impl IdeApp {
                                 continue;
                             }
                             this.install_file(tab.path, text, window, cx);
+                            if tab.pinned && let Some(id) = this.active {this.tools.pinned.insert(id);}
                             this.jump_to(
                                 super::Jump::Cursor(Position::new(tab.line, tab.column)),
                                 window,
                                 cx,
                             );
                         }
+                        this.order_tabs();
                         let recovered = this.restore_drafts(window, cx);
                         if let Some(id) = previous.or_else(|| {
                             this.buffers
@@ -256,122 +385,124 @@ impl IdeApp {
             .detach();
     }
 
-    fn update_component(&mut self, name: String, cx: &mut Context<Self>) {
-        let selection = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some(format!("Установить доверенный пакет {name}.corvus").into()),
-        });
-        cx.spawn(async move |view, cx| {
-            let Ok(Ok(Some(paths))) = selection.await else {
-                return;
-            };
-            let Some(path) = paths.into_iter().next() else {
-                return;
-            };
-            let _ = view.update(cx, |this, cx| {
-                this.status = format!("Установка {name}…");
-                cx.notify();
-            });
-            let tool = name.clone();
-            let result = smol::unblock(move || crate::portable::update(&tool, &path)).await;
-            let _ = view.update(cx, |this, cx| {
-                this.status = match result {
-                    Ok(version) => format!("{name} {version} установлен. Перезапустите CorvusIDE"),
-                    Err(error) => format!("Ошибка установки {name}: {error}"),
-                };
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    pub(super) fn settings_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn main_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let view = cx.weak_entity();
-        let prefs = Preferences {
-            recent: Vec::new(),
-            ..self.preferences
-        };
-        Button::new("preferences")
+        let focus = self.menu_focus.clone();
+        Button::new("main-menu")
             .small()
             .ghost()
-            .label("Настройки")
-            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, window, cx| {
-                let owner = view.clone();
-                menu = menu
-                    .submenu(
-                        "Компоненты",
-                        window,
-                        cx,
-                        move |mut tools, _, _| {
-                            let components = crate::portable::components();
-                            if components.is_empty() {
-                                return tools.label("Используются системные инструменты");
-                            }
-                            tools = tools.label("Установлены · Windows / WSL").separator();
-                            for component in components {
-                                let owner = owner.clone();
-                                let name = component.name.clone();
-                                let label = format!("{} {} · Обновить…", name, component.version);
-                                tools = tools.item(PopupMenuItem::new(label).on_click(
-                                    move |_, _, cx| {
-                                        let _ = owner.update(cx, |this, cx| {
-                                            this.update_component(name.clone(), cx)
+            .label("☰")
+            .tooltip("Главное меню")
+            .dropdown_menu(move |menu, window, cx| {
+                let view = view.clone();
+                menu.action_context(focus.clone())
+                    .submenu("Файл", window, cx, |menu, _, _| {
+                        menu.menu("Открыть проект…", Box::new(super::OpenProject))
+                            .menu("Быстрое открытие…", Box::new(super::QuickOpen))
+                            .menu("Сохранить", Box::new(super::SaveFile))
+                            .menu("Сохранить все", Box::new(super::SaveAll))
+                            .menu("Переименовать…", Box::new(super::RenameFile))
+                            .menu("Закрыть вкладку", Box::new(super::CloseTab))
+                    })
+                    .submenu("Код", window, cx, {
+                        let view = view.clone();
+                        move |menu, _, _| {
+                            menu.menu("Запустить тесты", Box::new(super::RunTests))
+                                .menu("Следующее совпадение", Box::new(super::NextMatch))
+                                .menu("Замена по проекту…", Box::new(super::ReplaceProject))
+                                .item(
+                                    PopupMenuItem::new("Отменить многофайловую правку").on_click({
+                                        let view = view.clone();
+                                        move |_, w, c| {
+                                            let _ = view.update(c, |a, c| a.undo_batch(w, c));
+                                        }
+                                    }),
+                                )
+                                .menu("Добавить в OpenCode", Box::new(super::OpenCodeSelection))
+                                .menu("Изменить через OpenCode…", Box::new(super::OpenCodeEdit))
+                                .menu("Новая сессия OpenCode", Box::new(super::NewOpenCode))
+                                .menu("Найти использования", Box::new(super::FindReferences))
+                                .menu("Переименовать символ…", Box::new(super::RenameSymbol))
+                                .menu("Форматировать документ", Box::new(super::FormatFile))
+                                .item(PopupMenuItem::new("Упорядочить импорты").on_click({
+                                    let view = view.clone();
+                                    move |_, w, c| {
+                                        let _ = view.update(c, |a, c| {
+                                            a.run_command(
+                                                super::intelligence::Command::Imports,
+                                                w,
+                                                c,
+                                            )
                                         });
+                                    }
+                                }))
+                                .item(PopupMenuItem::new("Исправить все проблемы (LSP)").on_click(
+                                    {
+                                        let view = view.clone();
+                                        move |_, w, c| {
+                                            let _ = view.update(c, |a, c| {
+                                                a.run_command(
+                                                    super::intelligence::Command::FixAll,
+                                                    w,
+                                                    c,
+                                                )
+                                            });
+                                        }
                                     },
-                                ));
-                            }
-                            tools
-                        },
+                                ))
+                                .item(PopupMenuItem::new("Перезапустить LSP").on_click({
+                                    let view = view.clone();
+                                    move |_, _, c| {
+                                        let _ = view.update(c, |a, c| a.restart_lsp(None, c));
+                                    }
+                                }))
+                                .item(
+                                    PopupMenuItem::new("PHP · Переиндексировать проект").on_click(
+                                        {
+                                            let view = view.clone();
+                                            move |_, _, c| {
+                                                let _ = view.update(c, |a, c| a.restart_php(c));
+                                            }
+                                        },
+                                    ),
+                                )
+                                .menu("Следующая проблема", Box::new(super::NextProblem))
+                                .menu("Предыдущая проблема", Box::new(super::PrevProblem))
+                        }
+                    })
+                    .submenu("Отладка", window, cx, |menu, _, _| {
+                        menu.menu("Запуск или продолжение", Box::new(super::DebugStart))
+                            .menu("Точка останова", Box::new(super::TogglePoint))
+                            .menu("Шаг", Box::new(super::DebugNext))
+                            .menu("Войти", Box::new(super::DebugIn))
+                            .menu("Выйти", Box::new(super::DebugOut))
+                            .menu("Остановить", Box::new(super::DebugStop))
+                    })
+                    .submenu("Вид", window, cx, |menu, _, _| {
+                        menu.menu("Палитра команд…", Box::new(super::Palette))
+                            .menu("Git и проверка правок", Box::new(super::SourceControl))
+                            .menu("Разделить редактор", Box::new(super::SplitPane))
+                            .menu("Структура файла", Box::new(super::Outline))
+                            .menu("OpenCode", Box::new(super::ToggleOpenCode))
+                            .menu("Проблемы", Box::new(super::ShowProblems))
+                            .menu("Проводник", Box::new(super::ToggleSidebar))
+                            .menu("Поиск по проекту…", Box::new(super::ProjectSearch))
+                            .menu("Терминал", Box::new(super::ToggleTerminal))
+                    })
+                    .separator()
+                    .item(
+                        PopupMenuItem::new("Настройки…").on_click(move |_, window, cx| {
+                            let _ = view.update(cx, |this, cx| this.open_settings(window, cx));
+                        }),
                     )
-                    .separator();
-                for (label, enabled, toggle) in [
-                    (
-                        "Восстанавливать сессию",
-                        prefs.restore,
-                        (|p: &mut Preferences| p.restore = !p.restore) as fn(&mut Preferences),
-                    ),
-                    ("Перенос строк", prefs.wrap, |p| {
-                        p.wrap = !p.wrap
-                    }),
-                    ("Номера строк", prefs.numbers, |p| {
-                        p.numbers = !p.numbers
-                    }),
-                    ("Линии отступов", prefs.guides, |p| {
-                        p.guides = !p.guides
-                    }),
-                    (
-                        "Отступ 2 пробела вместо 4",
-                        prefs.two_spaces,
-                        |p| p.two_spaces = !p.two_spaces,
-                    ),
-                ] {
-                    let view = view.clone();
-                    menu = menu.item(PopupMenuItem::new(label).checked(enabled).on_click(
-                        move |_, window, cx| {
-                            let _ = view.update(cx, |this, cx| {
-                                toggle(&mut this.preferences);
-                                let prefs = &this.preferences;
-                                for b in &this.buffers {
-                                    b.editor.update(cx, |state, cx| {
-                                        state.set_soft_wrap(prefs.wrap, window, cx);
-                                        state.set_line_number(prefs.numbers, window, cx);
-                                        state.set_indent_guides(prefs.guides, window, cx);
-                                        state.set_tab_size(prefs.tab_size(), cx);
-                                    });
-                                }
-                                this.persist(cx);
-                                cx.notify();
-                            });
-                        },
-                    ));
-                }
-                menu
             })
     }
 
-    pub(super) fn recent_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn recent_button(
+        &self,
+        project: String,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let view = cx.weak_entity();
         let paths: Vec<_> = self
             .preferences
@@ -382,7 +513,8 @@ impl IdeApp {
         Button::new("recent")
             .small()
             .ghost()
-            .label("Недавние")
+            .label(project)
+            .tooltip("Недавние проекты")
             .dropdown_menu(move |mut menu, _, _| {
                 if paths.is_empty() {
                     return menu.label("Нет недавних проектов");
@@ -405,7 +537,8 @@ impl IdeApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{Preferences, Project, Tab, read_tabs};
+    use super::{AiPreferences, Preferences, Project, Tab, read_tabs, resolve_ai_config};
+    use corvus_core::ai::{AiConfig, ProviderKind};
     use std::{fs, path::PathBuf};
     #[test]
     fn sessions_round_trip_without_file_contents_and_skip_deleted_files() {
@@ -413,6 +546,7 @@ mod tests {
         let path = root.join("файл.go");
         fs::write(&path, "private text").unwrap();
         let tab = Tab {
+            pinned: true,
             path: path.clone(),
             line: 2,
             column: 3,
@@ -423,6 +557,7 @@ mod tests {
             tabs: vec![
                 tab.clone(),
                 Tab {
+                    pinned: false,
                     path: root.join("gone"),
                     line: 0,
                     column: 0,
@@ -442,8 +577,13 @@ mod tests {
             .as_object_mut()
             .unwrap()
             .remove("opencode_visible");
+        legacy["recent"][0]["tabs"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("pinned");
         let legacy: Preferences = serde_json::from_value(legacy).unwrap();
         assert!(!legacy.recent[0].opencode_visible);
+        assert!(!legacy.recent[0].tabs[0].pinned);
         assert_eq!(
             read_tabs(&root, loaded.recent.first().cloned(), None),
             vec![(tab, "private text".to_owned())]
@@ -475,5 +615,85 @@ mod tests {
         );
         prefs.restore = false;
         assert_eq!(prefs.last_root(), None);
+    }
+
+    #[test]
+    fn ai_preferences_round_trip_and_legacy_defaults() {
+        let mut prefs = Preferences::default();
+        prefs.ai = AiPreferences {
+            provider: ProviderKind::Ollama,
+            base_url: "http://localhost:11434".into(),
+            model: "qwen2.5-coder:7b".into(),
+            api_key: "sk-secret".into(),
+            max_tokens: 512,
+            temperature: 0.5,
+            configured: true,
+        };
+        let data = serde_json::to_string(&prefs).unwrap();
+        let loaded: Preferences = serde_json::from_str(&data).unwrap();
+        assert_eq!(loaded.ai, prefs.ai);
+
+        // Legacy session.json without an `ai` section keeps defaults.
+        let mut legacy = serde_json::to_value(&prefs).unwrap();
+        legacy.as_object_mut().unwrap().remove("ai");
+        let loaded: Preferences = serde_json::from_value(legacy).unwrap();
+        assert_eq!(loaded.ai, AiPreferences::default());
+        assert!(!loaded.ai.configured);
+
+        // Partial AI sections from future/older builds also fill defaults.
+        let mut partial = serde_json::to_value(&prefs).unwrap();
+        partial["ai"] = serde_json::json!({ "model": "partial-model" });
+        let loaded: Preferences = serde_json::from_value(partial).unwrap();
+        assert_eq!(loaded.ai.model, "partial-model");
+        assert!(!loaded.ai.configured);
+    }
+
+    #[test]
+    fn ui_ai_settings_override_env_and_empty_config_disables_ai() {
+        let env = AiConfig {
+            kind: ProviderKind::OpenAiCompatible,
+            base_url: "https://env.example/v1".into(),
+            model: "env-model".into(),
+            api_key: Some("env-key".into()),
+            max_tokens: 10,
+            temperature: 0.1,
+        };
+        let default = AiPreferences::default();
+        assert_eq!(
+            resolve_ai_config(&default, Some(env.clone())),
+            Some(env.clone())
+        );
+        assert_eq!(resolve_ai_config(&default, None), None);
+
+        let saved = AiPreferences {
+            provider: ProviderKind::OpenAiCompatible,
+            base_url: "https://ui.example/v1".into(),
+            model: "ui-model".into(),
+            api_key: String::new(),
+            max_tokens: 128,
+            temperature: 0.3,
+            configured: true,
+        };
+        let resolved = resolve_ai_config(&saved, Some(env.clone())).unwrap();
+        assert_eq!(resolved.base_url, "https://ui.example/v1");
+        assert_eq!(resolved.model, "ui-model");
+        assert_eq!(resolved.api_key, None);
+        assert_eq!(resolved.max_tokens, 128);
+        assert_eq!(resolved.temperature, 0.3);
+
+        // Saved UI config with empty base URL/model explicitly turns AI off
+        // even if the environment still has IDE_AI_*.
+        let empty = AiPreferences {
+            configured: true,
+            ..AiPreferences::default()
+        };
+        assert_eq!(resolve_ai_config(&empty, Some(env)), None);
+        let blank = AiPreferences {
+            base_url: "   ".into(),
+            model: "   ".into(),
+            configured: true,
+            ..AiPreferences::default()
+        };
+        assert_eq!(resolve_ai_config(&blank, None), None);
     }
 }

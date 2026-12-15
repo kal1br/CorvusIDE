@@ -17,6 +17,8 @@ fn local_time() -> String {
 }
 #[derive(Clone)]
 pub struct Message {
+    pub expanded: bool,
+    pub elapsed: Option<std::time::Duration>,
     pub stamp: Option<String>,
     pub agent_name: Option<String>,
     pub role: Role,
@@ -69,6 +71,7 @@ pub struct Client {
     draft: String,
     // Compare replay progress without retaining any reasoning content.
     pub(super) progress_units: usize,
+    prompt_started: Option<std::time::Instant>,
     phase: Option<&'static str>,
 }
 
@@ -105,6 +108,7 @@ impl Client {
             failed_prompt: None,
             draft: String::new(),
             progress_units: 0,
+            prompt_started: None,
             phase: None,
         }
     }
@@ -221,18 +225,26 @@ impl Client {
         );
     }
     pub fn prompt(&mut self, text: &str, context: Vec<Value>, attachments: Vec<String>) {
-        if !self.ready() || text.trim().is_empty() {
+        if !self.ready()
+            || (text.trim().is_empty() && !context.iter().any(|v| v["type"] == "image"))
+        {
             return;
         }
-        let mut prompt = vec![json!({"type":"text","text":text})];
+        let mut prompt = Vec::new();
+        if !text.trim().is_empty() {
+            prompt.push(json!({"type":"text","text":text}));
+        }
         prompt.extend(context);
         self.messages.push(Message {
+            expanded: false,
+            elapsed: None,
             stamp: Some(local_time()),
             agent_name: None,
             role: Role::User,
             text: text.into(),
             attachments,
         });
+        self.prompt_started = Some(std::time::Instant::now());
         self.draft = text.to_string();
         self.failed_prompt = None;
         self.phase = None;
@@ -321,6 +333,21 @@ impl Client {
             return;
         };
         if kind == Pending::Prompt {
+            if let Some(start) = self.prompt_started.take()
+                && value.get("error").is_none()
+                && matches!(
+                    value["result"]["stopReason"].as_str(),
+                    Some("end_turn") | None
+                )
+                && let Some(answer) = self
+                    .messages
+                    .iter_mut()
+                    .rev()
+                    .take_while(|m| m.role != Role::User)
+                    .find(|m| m.role == Role::Agent)
+            {
+                answer.elapsed = Some(start.elapsed());
+            }
             self.cancelling = false;
             self.permissions.clear();
             self.completed += 1;
@@ -504,6 +531,7 @@ impl Client {
                         Some("resource_link") => {
                             content["name"].as_str().or(content["uri"].as_str())
                         }
+                        Some("image") => Some("Изображение"),
                         Some("resource") => content["resource"]["uri"].as_str(),
                         _ => None,
                     }
@@ -521,6 +549,8 @@ impl Client {
                 };
                 if self.messages.last().is_none_or(|last| last.role != role) {
                     self.messages.push(Message {
+                        expanded: false,
+                        elapsed: None,
                         stamp: (self.busy == Some(Pending::Prompt)).then(local_time),
                         agent_name: (self.busy == Some(Pending::Prompt))
                             .then(|| {
@@ -535,10 +565,11 @@ impl Client {
                         attachments: vec![],
                     });
                 }
-                let last = self.messages.last_mut().unwrap();
-                last.text.push_str(text);
-                if let Some(name) = attachment {
-                    last.attachments.push(name.into());
+                if let Some(last) = self.messages.last_mut() {
+                    last.text.push_str(text);
+                    if let Some(name) = attachment {
+                        last.attachments.push(name.into());
+                    }
                 }
             }
             "tool_call" | "tool_call_update" | "plan" | "plan_update" | "plan_removed"
@@ -621,6 +652,15 @@ mod tests {
         assert!(c.ready());
         assert_eq!(c.session, "new");
         assert_eq!(c.sessions[1].0, "saved");
+    }
+    #[test]
+    fn image_only_prompt_has_no_empty_text_block() {
+        let (mut client, rx) = session();
+        let image = json!({"type":"image","data":"AAAA","mimeType":"image/png"});
+        client.prompt("", vec![image.clone()], vec!["test.png".into()]);
+        let frame = rx.try_recv().unwrap();
+        assert_eq!(frame["params"]["prompt"], json!([image]));
+        assert_eq!(client.messages[0].attachments, ["test.png"]);
     }
     #[test]
     fn delegated_sessions_can_outlive_the_parent_turn() {
@@ -786,6 +826,25 @@ mod tests {
         assert_eq!(answer["result"]["outcome"]["optionId"], "reject");
         assert!(c.permissions.is_empty());
         assert!(c.prompt_label().is_some());
+    }
+
+    #[test]
+    fn duration_belongs_only_to_the_final_answer() {
+        let (mut c, _rx) = session();
+        c.prompt("test", vec![], vec![]);
+        for (kind, text) in [
+            ("agent_message_chunk", "plan"),
+            ("agent_thought_chunk", "..."),
+            ("agent_message_chunk", "done"),
+        ] {
+            c.receive(update(
+                "a",
+                json!({"sessionUpdate":kind,"content":{"text":text}}),
+            ));
+        }
+        c.receive(json!({"id":4,"result":{"stopReason":"end_turn"}}));
+        assert!(c.messages[1].elapsed.is_none());
+        assert!(c.messages[3].elapsed.is_some());
     }
 
     #[test]

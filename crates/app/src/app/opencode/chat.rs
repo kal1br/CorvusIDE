@@ -191,21 +191,12 @@ impl IdeApp {
 
     pub(super) fn chat_toolbar(&self, p: &Panel, cx: &mut Context<Self>) -> AnyElement {
         let client = &p.client;
-        let entries: Vec<_> = client
+        let indices: Vec<_> = client
             .messages
             .iter()
             .enumerate()
-            .filter_map(|(i, m)| {
-                let author = match m.role {
-                    Role::User => "Вы",
-                    Role::Agent => "OpenCode",
-                    _ => return None,
-                };
-                let excerpt = compact(m.text.trim().lines().next().unwrap_or("Вложение"), 38);
-                Some((i, format!("{author} · {excerpt}")))
-            })
+            .filter_map(|(i, m)| matches!(m.role, Role::User).then_some(i))
             .collect();
-        let indices: Vec<_> = entries.iter().map(|(i, _)| *i).collect();
         let at_end = follow_stream(p.selected, p.scroll.max_offset().y + p.scroll.offset().y);
         let anchor = p.selected.unwrap_or_else(|| {
             if at_end {
@@ -216,14 +207,31 @@ impl IdeApp {
         });
         let [prev, next] = neighbors(&indices, anchor);
         let view = cx.weak_entity();
-        let count = entries.len();
+        let count = indices.len();
         let menu = Button::new("oc-jumps")
-            .xsmall()
+            .small()
             .ghost()
-            .label(format!("Лента {count} ▾"))
-            .tooltip("Перейти к сообщению")
+            .icon(IconName::List)
+            .tooltip(format!("Мои сообщения ({count})"))
             .disabled(count == 0)
-            .dropdown_menu_with_anchor(Anchor::BottomRight, move |mut menu, _, _| {
+            .dropdown_menu_with_anchor(Anchor::BottomRight, move |mut menu, _, cx| {
+                // Build excerpts only when the user opens the message list.
+                let Ok(Some(entries)) = view.read_with(cx, |this, _| {
+                    let messages = &this.opencode.as_ref()?.client.messages;
+                    Some(
+                        indices
+                            .iter()
+                            .filter_map(|&i| {
+                                let m = messages.get(i)?;
+                                let excerpt =
+                                    compact(m.text.trim().lines().next().unwrap_or("Вложение"), 38);
+                                Some((i, excerpt))
+                            })
+                            .collect::<Vec<_>>(),
+                    )
+                }) else {
+                    return menu;
+                };
                 menu = menu.scrollable(true).max_h(px(380.)).max_w(px(440.));
                 for (n, (index, title)) in entries.iter().enumerate() {
                     let view = view.clone();
@@ -238,26 +246,42 @@ impl IdeApp {
             });
         let mut row = h_flex()
             .flex_wrap()
+            .gap_1()
             .min_w(px(0.))
             .child(
                 Button::new("oc-find")
-                    .xsmall()
+                    .small()
                     .ghost()
                     .icon(IconName::Search)
                     .tooltip("Поиск сообщений")
                     .on_click(cx.listener(|a, _, w, c| a.toggle_find(w, c))),
             )
             .child(menu);
-        for (id, label, tip, target) in [
-            ("oc-prev", "↑", "Предыдущее сообщение", prev),
-            ("oc-next", "↓", "Следующее сообщение", next),
-            ("oc-bottom", "⇊", "К последнему ответу", None),
+        for (id, icon, tip, target) in [
+            (
+                "oc-prev",
+                IconName::ArrowUp,
+                "Моё предыдущее сообщение",
+                prev,
+            ),
+            (
+                "oc-next",
+                IconName::ArrowDown,
+                "Моё следующее сообщение",
+                next,
+            ),
+            (
+                "oc-bottom",
+                IconName::ChevronsDown,
+                "К последнему ответу",
+                None,
+            ),
         ] {
             row = row.child(
                 Button::new(id)
                     .ghost()
-                    .xsmall()
-                    .label(label)
+                    .small()
+                    .icon(icon)
                     .tooltip(tip)
                     .disabled(count == 0 || (target.is_none() && id != "oc-bottom"))
                     .on_click(cx.listener(move |this, _, _, cx| this.chat_jump(target, cx))),
@@ -310,6 +334,7 @@ impl IdeApp {
                 .child(div().font_semibold().child(usage));
             for a in &p.attachments {
                 let kind = match a.block["type"].as_str() {
+                    Some("image") => "Изображение",
                     Some("resource") => "Буфер",
                     Some("text") => "Выделение",
                     _ => "Файл",
@@ -449,6 +474,61 @@ impl IdeApp {
     }
 
     pub(super) fn chat_row(
+        &self,
+        i: usize,
+        m: &Message,
+        selected: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if !matches!(m.role, Role::Thought | Role::Tool(_)) {
+            return self.message_body(i, m, selected, cx);
+        }
+        let Some(panel) = self.opencode.as_ref() else {
+            return self.message_body(i, m, selected, cx);
+        };
+        let messages = &panel.display_client().messages;
+        let (label, count) = if m.role == Role::Thought {
+            ("Размышления".to_string(), 1)
+        } else {
+            let count = messages[i..]
+                .iter()
+                .take_while(|m| matches!(m.role, Role::Tool(_)))
+                .count();
+            (format!("Действия · {count}"), count)
+        };
+        let mut group = v_flex().flex_shrink_0().gap_1().child(
+            h_flex()
+                .id(("oc-group", i))
+                .cursor_pointer()
+                .gap_1()
+                .py_1()
+                .text_xs()
+                .text_color(rgb(cli::MUTED))
+                .hover(|s| s.bg(rgb(cli::RAISED)))
+                .child(if m.expanded { "▾" } else { "▸" })
+                .child(label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(p) = &mut this.opencode {
+                        let client = match &mut p.preview {
+                            Some(v) => &mut v.client,
+                            None => &mut p.client,
+                        };
+                        if let Some(m) = client.messages.get_mut(i) {
+                            m.expanded ^= true;
+                            cx.notify();
+                        }
+                    }
+                })),
+        );
+        if m.expanded {
+            for j in i..i + count {
+                group = group.child(self.message_body(j, &messages[j], false, cx));
+            }
+        }
+        group.into_any_element()
+    }
+
+    fn message_body(
         &self,
         i: usize,
         m: &Message,
@@ -618,13 +698,6 @@ impl IdeApp {
                 .py_1()
                 .text_sm()
                 .text_color(rgb(cli::MUTED))
-                .child(
-                    div()
-                        .text_xs()
-                        .font_semibold()
-                        .text_color(rgb(cli::ACCENT))
-                        .child("Размышления"),
-                )
                 .child(m.text.clone())
                 .into_any_element(),
             Role::Notice => base
@@ -836,6 +909,20 @@ impl IdeApp {
                                     }
                                 }),
                         ),
+                    );
+                }
+                if let Some(elapsed) = m.elapsed {
+                    let secs = elapsed.as_secs();
+                    let duration = match secs {
+                        0 => "меньше секунды".to_string(),
+                        1..60 => format!("{secs} с"),
+                        _ => format!("{} мин {} с", secs / 60, secs % 60),
+                    };
+                    card = card.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(cli::MUTED))
+                            .child(format!("Время ответа · {duration}")),
                     );
                 }
                 card.into_any_element()

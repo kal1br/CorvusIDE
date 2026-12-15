@@ -46,6 +46,7 @@ pub const HEADER_HEIGHT: f32 = 32.0;
 
 /// Padding around the screen, in logical pixels.
 const SCREEN_PADDING: f32 = 6.0;
+const SCROLLBACK_ROWS: usize = 10_000;
 const DEFAULT_ROWS: u16 = 24;
 const DEFAULT_COLS: u16 = 100;
 
@@ -69,6 +70,34 @@ pub struct TerminalLaunch {
 }
 
 impl TerminalLaunch {
+    pub fn installer(name: &str, distro: Option<String>, mut args: Vec<String>) -> Self {
+        if let Some(distro) = distro {
+            let label = format!("{name} · WSL · {distro}");
+            let mut command = vec![
+                "-d".into(),
+                distro,
+                "--cd".into(),
+                "~".into(),
+                "--exec".into(),
+            ];
+            command.extend(args);
+            return Self {
+                program: "wsl.exe".into(),
+                args: command,
+                cwd: Some(PathBuf::from(r"C:\")),
+                label,
+            };
+        }
+        let home =
+            std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
+        Self {
+            program: args.remove(0),
+            args,
+            cwd: home,
+            label: name.to_string(),
+        }
+    }
+
     pub fn task(root: &Path, map: Option<&WslPathMap>, mut args: Vec<String>) -> Self {
         let mut launch = Self::for_project(root, map);
         launch.label = args[0].clone();
@@ -83,7 +112,6 @@ impl TerminalLaunch {
                 "/usr/bin/env".into(),
                 format!("PATH={path}"),
             ]);
-            launch.args.extend(crate::portable::wsl_args());
             launch.args.extend(args)
         } else {
             launch.program = args.remove(0);
@@ -100,15 +128,7 @@ impl TerminalLaunch {
                 let unix_root = map.unix_path(root).unwrap_or_else(|| "/".to_string());
                 return Self {
                     program: "wsl.exe".to_string(),
-                    args: {
-                        let mut args =
-                            vec!["-d".into(), map.distro.clone(), "--cd".into(), unix_root];
-                        if crate::portable::dir("go").is_some() {
-                            args.push("--exec".into());
-                            args.extend(crate::portable::wsl_args());
-                        }
-                        args
-                    },
+                    args: vec!["-d".into(), map.distro.clone(), "--cd".into(), unix_root],
                     // `CreateProcess` rejects a UNC working directory; `wsl.exe`
                     // changes into the distribution directory itself.
                     cwd: Some(PathBuf::from(r"C:\")),
@@ -378,7 +398,8 @@ impl InputHandler for TerminalInputHandler {
 /// The terminal view. Owns the pty, the emulated screen and the keyboard focus
 /// handle; the toolbar around it lives in `IdeApp`.
 pub struct TerminalState {
-    pub(crate) panel_height: f32,
+    pub(crate) panel_size: Size<Pixels>,
+    scroll_remainder: f32,
     focus_handle: FocusHandle,
     parser: vt100::Parser<TerminalCallbacks>,
     writer: Option<Box<dyn Write + Send>>,
@@ -394,7 +415,8 @@ pub struct TerminalState {
 impl TerminalState {
     pub fn new(launch: TerminalLaunch, cx: &mut Context<Self>) -> Self {
         let mut terminal = Self {
-            panel_height: 0.,
+            panel_size: Size::default(),
+            scroll_remainder: 0.,
             focus_handle: cx.focus_handle(),
             parser: parser_for(DEFAULT_ROWS, DEFAULT_COLS),
             writer: None,
@@ -485,12 +507,14 @@ impl TerminalState {
 
     /// Clear the emulated screen without touching the running shell.
     pub fn clear(&mut self, cx: &mut Context<Self>) {
+        self.scroll_remainder = 0.;
         self.parser = parser_for(self.rows, self.cols);
         cx.notify();
     }
 
     /// Kill the shell and start a fresh one in the same project.
     pub fn restart(&mut self, cx: &mut Context<Self>) {
+        self.scroll_remainder = 0.;
         self.parser = parser_for(self.rows, self.cols);
         self.start(cx);
     }
@@ -499,6 +523,8 @@ impl TerminalState {
         let Some(writer) = self.writer.as_mut() else {
             return;
         };
+        self.parser.screen_mut().set_scrollback(0);
+        self.scroll_remainder = 0.;
         if writer
             .write_all(bytes)
             .and_then(|()| writer.flush())
@@ -553,10 +579,10 @@ impl TerminalState {
     }
 
     /// Resize the emulated screen and the pty to the space the UI gives us.
-    fn fit(&mut self, window: &Window, font_size: Pixels, line_height: f32) -> (u16, u16) {
+    fn fit(&mut self, font_size: Pixels, line_height: f32) -> (u16, u16) {
         let (rows, cols) = grid_size(
-            window.viewport_size().width.as_f32(),
-            self.panel_height,
+            self.panel_size.width.as_f32(),
+            self.panel_size.height.as_f32(),
             font_size.as_f32(),
             line_height,
         );
@@ -564,7 +590,7 @@ impl TerminalState {
         if rows != self.rows || cols != self.cols {
             self.rows = rows;
             self.cols = cols;
-            self.parser.set_size(pty_axis(rows), pty_axis(cols));
+            resize_screen(&mut self.parser, rows, cols);
             if let Some(master) = &self.master {
                 let _ = master.resize(PtySize {
                     rows,
@@ -610,6 +636,7 @@ fn screen_contents(
     theme_background: Hsla,
     mono: SharedString,
 ) -> (String, Vec<TextRun>) {
+    let cursor_visible = cursor_visible && screen.scrollback() == 0;
     let (cursor_row, cursor_col) = screen.cursor_position();
     let palette = Palette {
         foreground: theme_foreground,
@@ -683,7 +710,7 @@ impl Render for TerminalState {
         let foreground = theme.foreground;
         let background = theme.background;
 
-        let (rows, cols) = self.fit(window, font_size, line_height);
+        let (rows, cols) = self.fit(font_size, line_height);
         let cursor_visible =
             self.focus_handle.is_focused(window) && !self.parser.screen().hide_cursor();
         let (text, runs) = self.screen_text(
@@ -708,6 +735,19 @@ impl Render for TerminalState {
             .line_height(px(line_height))
             .text_color(foreground)
             .track_focus(&self.focus_handle)
+            .on_scroll(cx.listener(move |this, event: &ScrollEvent, _, cx| {
+                let delta = event.delta.pixel_delta(px(line_height)).y.as_f32();
+                if delta != 0. {
+                    if scroll_history(
+                        this.parser.screen_mut(),
+                        &mut this.scroll_remainder,
+                        delta / line_height,
+                    ) {
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                }
+            }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.on_key_down(event, window, cx);
             }))
@@ -870,17 +910,44 @@ fn control_byte(key: &str) -> Option<u8> {
     }
 }
 
+// Trackpads can send many small deltas before moving a whole row.
+fn scroll_history(screen: &mut vt100::Screen, remainder: &mut f32, delta: f32) -> bool {
+    let current = screen.scrollback();
+    let offset = (*remainder + delta).clamp(
+        -(current as f32),
+        (screen.scrollback_len() - current) as f32,
+    );
+    *remainder = offset.fract();
+    let next = current.saturating_add_signed(offset as isize);
+    if next == current {
+        return false;
+    }
+    screen.set_scrollback(next);
+    true
+}
+
+fn resize_screen(parser: &mut vt100::Parser<TerminalCallbacks>, rows: u16, cols: u16) {
+    let offset = parser.screen().scrollback();
+    let old_rows = parser.screen().size().0.get();
+    parser.set_size(pty_axis(rows), pty_axis(cols));
+    if offset > 0 {
+        parser
+            .screen_mut()
+            .set_scrollback(offset.saturating_add_signed(old_rows as isize - rows as isize));
+    }
+}
+
 fn parser_for(rows: u16, cols: u16) -> vt100::Parser<TerminalCallbacks> {
     vt100::Parser::new_with_callbacks(
         pty_axis(rows),
         pty_axis(cols),
-        0,
+        SCROLLBACK_ROWS,
         TerminalCallbacks::default(),
     )
 }
 
 fn pty_axis(value: u16) -> NonZeroU16 {
-    NonZeroU16::new(value.max(1)).expect("terminal size is never zero")
+    NonZeroU16::new(value.max(1)).unwrap_or(NonZeroU16::MIN)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1034,6 +1101,32 @@ mod tests {
         assert_eq!(rows, 15);
         assert_eq!(super::grid_size(1000., 500., 14., 18.), (rows + 10, cols));
         assert_eq!(super::grid_size(1000., 100., 14., 18.), (3, cols));
+    }
+
+    #[test]
+    fn scrolls_through_output_in_fractional_steps_and_stops_at_both_ends() {
+        let mut parser = super::parser_for(2, 10);
+        parser.process(b"one\r\ntwo\r\nthree\r\nfour");
+        let screen = parser.screen_mut();
+        let mut remainder = 0.;
+        assert!(!super::scroll_history(screen, &mut remainder, 0.5));
+        assert!(super::scroll_history(screen, &mut remainder, 0.5));
+        assert_eq!(screen.contents(), "two\nthree");
+        assert!(super::scroll_history(screen, &mut remainder, 100.));
+        assert_eq!(screen.contents(), "one\ntwo");
+        assert!(super::scroll_history(screen, &mut remainder, -100.));
+        assert_eq!(screen.contents(), "three\nfour");
+    }
+
+    #[test]
+    fn resize_keeps_history_visible() {
+        let mut parser = super::parser_for(2, 10);
+        parser.process(b"one\r\ntwo\r\nthree\r\nfour");
+        parser.screen_mut().set_scrollback(2);
+        super::resize_screen(&mut parser, 2, 20);
+        assert_eq!(parser.screen().contents(), "one\ntwo");
+        super::resize_screen(&mut parser, 3, 20);
+        assert_eq!(parser.screen().contents(), "one\ntwo\nthree");
     }
 
     fn keystroke(source: &'static str) -> Keystroke {

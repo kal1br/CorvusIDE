@@ -16,12 +16,13 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use corvus_core::{
-    ai::{AiConfig, LanguageModel, build_model},
-    lsp::{LspClient, SyncKind, TextChange},
+    ai::LanguageModel,
+    lsp::{LspClient, SyncKind},
+    php::PhpEngine,
     project::{self, Language},
     project_search::{self, Hit, SearchOptions},
     source_index,
@@ -39,7 +40,6 @@ use gpui_kit::component::{
     },
     label::Label,
     list::ListItem,
-    menu::AppMenuBar,
     status_bar::StatusBar,
     tooltip::Tooltip,
     tree::{Tree, TreeEvent, TreeState},
@@ -48,33 +48,55 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::languages::highlighter_for;
 use crate::terminal::{HEADER_HEIGHT, TerminalLaunch, TerminalState};
-use crate::workspace::{self, WslDistro};
+use crate::workspace;
 
 use gpui_kit::component::Disableable;
 mod agent;
+pub(crate) mod ai_runtime;
 mod changes;
 mod commands;
+mod context;
 mod database;
 mod debugger;
 mod editor_tools;
 mod edits;
 mod files;
+mod history;
 mod intelligence;
+mod lsp_log;
+mod lsp_state;
 mod opencode;
 mod panels;
+pub(crate) mod php_backend;
 mod php_format;
 mod recovery;
 pub(crate) use recovery::install_panic_log;
 mod saving;
 mod session;
+mod settings;
 mod snapshot;
+mod util;
 use saving::ActionAfterSave;
+use util::{
+    MAX_OPEN_FILE_BYTES, ensure_text_size, find_source_file, lsp_short, read_file_text,
+    target_path, write_atomic,
+};
+use util::{
+    change_between, group_hits, highlight_runs, lsp_position_to_char, path_runs, results_label,
+    search_child_index,
+};
 
+#[derive(Action, Clone, PartialEq)]
+#[action(no_json)]
+pub struct Shortcut(pub usize);
 actions!(
     ide,
     [
+        OpenSettings,
+        ZoomIn,
+        ZoomOut,
+        ZoomReset,
         DebugStart,
         DebugStop,
         DebugNext,
@@ -147,6 +169,8 @@ struct Buffer {
     editor: Entity<EditorState>,
     version: i64,
     dirty: bool,
+    autosave_at: Option<std::time::Instant>,
+    recovered: bool,
     /// Text last written to disk (or loaded on open). `dirty` is derived from
     /// it so programmatic editor updates and undo back to the saved state do
     /// not leave a false "unsaved" marker.
@@ -210,14 +234,23 @@ impl Drop for ProjectSearchState {
 /// A language server process shared by every buffer of one language.
 enum ClientSlot {
     Starting {
-        label: String,
+        name: String,
+        /// Unique token used to ignore results from a superseded launch.
         attempt: u64,
+        /// Human attempt number (1 for the first start).
+        number: u32,
+        /// `Some` while waiting for a delayed restart; `None` while spawning.
+        retry_at: Option<Instant>,
+        reason: Option<String>,
     },
     Ready {
         client: Arc<LspClient>,
         label: String,
     },
-    Failed(String),
+    Failed {
+        name: String,
+        message: String,
+    },
 }
 
 /// Everything needed to launch a server away from the UI thread.
@@ -233,9 +266,6 @@ enum ClientLaunch {
     },
     Failed(String),
 }
-
-/// How many automatic restarts a crashed server gets before it is left off.
-const MAX_CLIENT_RESTARTS: u32 = 2;
 
 enum Jump {
     Cursor(Position),
@@ -261,7 +291,8 @@ pub struct IdeApp {
     file_busy: bool,
     navigation: u64,
     project_request: u64,
-    menu_bar: Entity<AppMenuBar>,
+    menu_focus: FocusHandle,
+    settings: Option<Entity<settings::Settings>>,
     tree: Entity<TreeState>,
     root: Option<PathBuf>,
     expanded: HashSet<PathBuf>,
@@ -271,13 +302,16 @@ pub struct IdeApp {
     next_buffer_id: u64,
     prompt_pending: bool,
     clients: HashMap<Language, ClientSlot>,
-    client_restarts: HashMap<Language, u32>,
+    client_backoff: HashMap<Language, lsp_state::Backoff>,
     next_client_attempt: u64,
+    php: Option<php_backend::PhpBackend>,
     project_generation: u64,
     model: Option<Arc<dyn LanguageModel>>,
+    /// Shared AI latency metrics and last error.
+    ai_runtime: ai_runtime::SharedRuntime,
+    /// API key of the active model, used only to redact error text.
+    ai_secret: Option<String>,
     status: String,
-    wsl: Option<Vec<WslDistro>>,
-    wsl_loading: bool,
     terminal: Option<Entity<TerminalState>>,
     terminal_visible: bool,
     sidebar_view: SidebarView,
@@ -296,17 +330,14 @@ impl IdeApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (root, file) = initial_target();
         let preferences = session::Preferences::load();
+        preferences.appearance(cx);
         let root = root.or_else(|| preferences.last_root());
 
         let tree = cx.new(|cx| TreeState::new(cx));
-        let menu_bar = AppMenuBar::new(cx);
 
-        let model: Option<Arc<dyn LanguageModel>> = if ai_enabled() {
-            let model: Box<dyn LanguageModel> = build_model(&AiConfig::from_env());
-            Some(Arc::from(model))
-        } else {
-            None
-        };
+        let ai_config = session::current_ai_config(&preferences.ai);
+        let ai_secret = ai_config.as_ref().and_then(|config| config.api_key.clone());
+        let model: Option<Arc<dyn LanguageModel>> = ai_runtime::build_ai_model(ai_config.as_ref());
 
         let tree_subscription = cx.subscribe(&tree, |this, _tree, event: &TreeEvent, cx| {
             match event {
@@ -335,7 +366,7 @@ impl IdeApp {
                 this.git_refresh(cx);
             }
         });
-        Self::watch_diagnostics(cx);
+        Self::watch_diagnostics(window, cx);
         Self::watch_recovery(window, cx);
         let mut app = Self {
             laravel: Default::default(),
@@ -356,7 +387,8 @@ impl IdeApp {
             file_busy: false,
             navigation: 0,
             project_request: 0,
-            menu_bar,
+            menu_focus: cx.focus_handle(),
+            settings: None,
             tree,
             root: None,
             expanded: HashSet::new(),
@@ -366,13 +398,14 @@ impl IdeApp {
             next_buffer_id: 0,
             prompt_pending: false,
             clients: HashMap::new(),
-            client_restarts: HashMap::new(),
+            client_backoff: HashMap::new(),
             next_client_attempt: 0,
+            php: None,
             project_generation: 0,
             model,
+            ai_runtime: ai_runtime::shared(),
+            ai_secret,
             status: "Проект не открыт".to_string(),
-            wsl: None,
-            wsl_loading: false,
             terminal: None,
             terminal_visible: false,
             sidebar_view: SidebarView::Files,
@@ -436,33 +469,6 @@ impl IdeApp {
             .detach();
     }
 
-    /// Discover WSL distributions in the background, then render one button per
-    /// distribution.
-    fn load_wsl(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.wsl.is_some() || self.wsl_loading {
-            return;
-        }
-        self.wsl_loading = true;
-        cx.notify();
-
-        let task = cx.background_spawn(async { workspace::discover_wsl() });
-        let this = cx.weak_entity();
-        window
-            .spawn(cx, async move |cx| {
-                let distros = task.await;
-                cx.update(|_, cx| {
-                    this.update(cx, |this, cx| {
-                        this.wsl = Some(distros);
-                        this.wsl_loading = false;
-                        cx.notify();
-                    })
-                    .ok();
-                })
-                .ok();
-            })
-            .detach();
-    }
-
     fn open_project(
         &mut self,
         root: PathBuf,
@@ -470,37 +476,21 @@ impl IdeApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if workspace::is_wsl_unc(&root) && crate::portable::dir("python").is_some() {
-            self.status = "Подготовка компонентов WSL…".into();
-            cx.notify();
-        }
         self.project_request += 1;
         let request = self.project_request;
         let view = cx.weak_entity();
         window
             .spawn(cx, async move |cx| {
-                let (root, exists, tools_error) = smol::unblock(move || {
+                let (root, exists) = smol::unblock(move || {
                     let root = workspace::normalize_root(root);
                     let exists = root.is_dir();
-                    // Finish initial WSL extraction before the workspace agent's
-                    // five-second request timeout starts.
-                    let mut tools_error = false;
-                    if exists && crate::portable::dir("python").is_some()
-                        && workspace::is_wsl_unc(&root) {
-                        tools_error = !agent::command(&root, "/bin/true")
-                            .is_ok_and(|mut c| c.output().is_ok_and(|o| o.status.success()));
-                    }
-                    (root, exists, tools_error)
+                    (root, exists)
                 })
                 .await;
                 let _ = cx.update(|window, cx| {
                     let _ = view.update(cx, |this, cx| {
                         if this.project_request != request {
                             return;
-                        }
-                        if tools_error {
-                            this.status = "Не удалось подготовить компоненты WSL. Проверьте tar, flock и место на диске".into();
-                            cx.notify();
                         }
                         if exists {
                             this.request_action(
@@ -540,7 +530,8 @@ impl IdeApp {
         self.changes = Default::default();
         self.agent = None;
         self.clients.clear();
-        self.client_restarts.clear();
+        self.client_backoff.clear();
+        self.php = None;
         // A running shell keeps the old project's working directory.
         self.terminal = None;
         // The file index and an open quick-open dialog belong to the old
@@ -558,6 +549,9 @@ impl IdeApp {
         self.project_generation += 1;
         // Must be set before `rebuild_tree`: the tree reads `self.root`.
         self.root = Some(root.clone());
+        if let Some(settings) = &self.settings {
+            settings.update(cx, |s, cx| s.set_root(self.root.clone(), cx));
+        }
         self.path_map = workspace::WslPathMap::from_unc(&root);
         self.start_agent(window, cx);
         self.git_refresh(cx);
@@ -1236,7 +1230,8 @@ impl IdeApp {
                     let text = reader
                         .and_then(|a| a.read(&file))
                         .map(Ok)
-                        .unwrap_or_else(|| fs::read_to_string(&file));
+                        .unwrap_or_else(|| read_file_text(&file, MAX_OPEN_FILE_BYTES))
+                        .and_then(|text| ensure_text_size(text, MAX_OPEN_FILE_BYTES));
                     (file, text)
                 })
                 .await;
@@ -1287,8 +1282,14 @@ impl IdeApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let language = Language::from_path(&file);
+        let language = Language::from_source(&file, &text);
         let uri = self.uri_for(&file);
+        let php = if language == Language::Php {
+            let _ = self.ensure_php_backend(cx);
+            self.php.as_ref().map(|php| php.engine.clone())
+        } else {
+            None
+        };
 
         let client = if uri.is_empty() || !language.has_language_server() {
             None
@@ -1298,7 +1299,7 @@ impl IdeApp {
 
         let editor = cx.new(|cx| {
             EditorState::new(window, cx)
-                .language(highlighter_for(language).name().to_string())
+                .language(language.highlighter_name().to_string())
                 .searchable(true)
                 .folding(true)
                 .gutter_decorations_width(px(4.))
@@ -1334,8 +1335,15 @@ impl IdeApp {
         if let Some(client) = &client {
             match client.did_open(&uri, language.language_id(), &text) {
                 Ok(()) => opened = true,
-                Err(err) => eprintln!("[corvus] didOpen failed: {err}"),
+                Err(err) => self.report_lsp_error(language, "didOpen", &err.to_string()),
             }
+        }
+        if let Some(engine) = &php {
+            let diagnostics = engine.did_open(&file, &text);
+            if let Some(php) = &mut self.php {
+                php.note_open(&file, diagnostics);
+            }
+            opened = true;
         }
 
         let gutter = editor.update(cx, |s, c| s.create_gutter_decorations_collection(vec![], c));
@@ -1350,6 +1358,8 @@ impl IdeApp {
             editor: editor.clone(),
             version: 1,
             dirty: false,
+            autosave_at: None,
+            recovered: false,
             saved_text: text.clone(),
             synced_text: text,
             opened,
@@ -1358,6 +1368,8 @@ impl IdeApp {
         };
         if let Some(client) = client {
             self.attach_providers(&buffer, client, cx);
+        } else if let Some(engine) = php {
+            self.attach_php_providers(&buffer, engine, cx);
         }
         self.buffers.push(buffer);
         self.mark_changes(id, true, cx);
@@ -1381,17 +1393,17 @@ impl IdeApp {
         }
     }
 
-    /// Return the shared server for `language`, starting it in the background
-    /// on first use. `None` means "not ready yet" (or failed); the providers
-    /// are attached later by [`Self::on_client_ready`].
     fn ensure_client(
         &mut self,
         language: Language,
         cx: &mut Context<Self>,
     ) -> Option<Arc<LspClient>> {
+        if language == Language::Php {
+            return None;
+        }
         match self.clients.get(&language) {
             Some(ClientSlot::Ready { client, .. }) => Some(client.clone()),
-            Some(ClientSlot::Starting { .. } | ClientSlot::Failed(_)) => None,
+            Some(ClientSlot::Starting { .. } | ClientSlot::Failed { .. }) => None,
             None => {
                 self.start_client(language, cx);
                 None
@@ -1418,23 +1430,88 @@ impl IdeApp {
         }
     }
 
+    fn client_name(&self, language: Language) -> String {
+        if language == Language::Php {
+            return workspace::server_name(language).to_string();
+        }
+        if self.path_map.is_some() {
+            format!("{} (WSL)", workspace::server_name(language))
+        } else {
+            workspace::server_name(language).to_string()
+        }
+    }
+
+    fn redact_lsp(&self, text: &str) -> String {
+        ai_runtime::redact_secret(text, self.ai_secret.as_deref())
+    }
+
+    pub(super) fn log_lsp(&self, tag: &str, message: &str) {
+        lsp_log::log(tag, message, self.ai_secret.as_deref());
+    }
+
+    /// Record a visible LSP protocol error (didOpen/didChange/initialize) in
+    /// the log, the problems panel and (via status refresh) the status bar.
+    fn report_lsp_error(&mut self, language: Language, context: &str, error: &str) {
+        let message = self.redact_lsp(&format!("{context}: {error}"));
+        self.log_lsp(
+            "error",
+            &format!("{}: {message}", self.client_name(language)),
+        );
+        self.intelligence
+            .lsp_errors
+            .insert(language, lsp_short(&message, 180));
+        self.refresh_status();
+    }
+
     fn start_client(&mut self, language: Language, cx: &mut Context<Self>) {
-        if matches!(
-            self.clients.get(&language),
-            Some(ClientSlot::Starting { .. } | ClientSlot::Ready { .. })
-        ) {
+        if language == Language::Php || self.clients.contains_key(&language) {
             return;
         }
+        let number = self
+            .client_backoff
+            .get(&language)
+            .map(lsp_state::Backoff::next_attempt)
+            .unwrap_or(1);
+        let reason = self
+            .client_backoff
+            .get(&language)
+            .and_then(|backoff| backoff.last_reason().map(str::to_owned));
+        self.spawn_client(language, number, None, reason, cx);
+    }
 
+    fn spawn_client(
+        &mut self,
+        language: Language,
+        number: u32,
+        retry_at: Option<Instant>,
+        reason: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         let launch = self.client_launch(language);
         let attempt = self.next_client_attempt;
         self.next_client_attempt += 1;
         let generation = self.project_generation;
+        let name = self.client_name(language);
+        if number > 1 || reason.is_some() {
+            self.log_lsp(
+                "start",
+                &format!(
+                    "{name}: попытка {number}{}",
+                    reason
+                        .as_deref()
+                        .map(|r| format!(", причина: {r}"))
+                        .unwrap_or_default()
+                ),
+            );
+        }
         self.clients.insert(
             language,
             ClientSlot::Starting {
-                label: "запускается…".to_string(),
+                name,
                 attempt,
+                number,
+                retry_at,
+                reason,
             },
         );
 
@@ -1450,6 +1527,100 @@ impl IdeApp {
         .detach();
     }
 
+    fn schedule_retry(&mut self, language: Language, name: String, reason: String) {
+        let reason = lsp_short(&self.redact_lsp(&reason), 200);
+        let now = Instant::now();
+        let decision = self
+            .client_backoff
+            .entry(language)
+            .or_default()
+            .on_failure(now, reason.clone());
+        match decision {
+            lsp_state::Failure::Retry { delay, attempt } => {
+                let due = now + delay;
+                self.log_lsp(
+                    "retry",
+                    &format!(
+                        "{name}: перезапуск через {} мс (попытка {attempt}, {reason})",
+                        delay.as_millis()
+                    ),
+                );
+                self.intelligence
+                    .lsp_errors
+                    .insert(language, reason.clone());
+                let token = self.next_client_attempt;
+                self.next_client_attempt += 1;
+                self.clients.insert(
+                    language,
+                    ClientSlot::Starting {
+                        name,
+                        attempt: token,
+                        number: attempt,
+                        retry_at: Some(due),
+                        reason: Some(reason),
+                    },
+                );
+            }
+            lsp_state::Failure::GiveUp { message } => {
+                let message = lsp_short(&self.redact_lsp(&message), 240);
+                self.log_lsp("failed", &format!("{name}: {message}"));
+                self.intelligence
+                    .lsp_errors
+                    .insert(language, message.clone());
+                self.clients
+                    .insert(language, ClientSlot::Failed { name, message });
+            }
+        }
+    }
+
+    fn advance_client_retries(&mut self, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let due: Vec<_> = self
+            .clients
+            .iter()
+            .filter_map(|(&language, slot)| match slot {
+                ClientSlot::Starting {
+                    retry_at: Some(at), ..
+                } if now >= *at => Some(language),
+                _ => None,
+            })
+            .collect();
+        for language in due {
+            let launched = self
+                .client_backoff
+                .get_mut(&language)
+                .is_some_and(|backoff| backoff.take_due(now));
+            if !launched {
+                continue;
+            }
+            let number = self
+                .client_backoff
+                .get(&language)
+                .map(lsp_state::Backoff::next_attempt)
+                .unwrap_or(2);
+            let reason = match self.clients.get(&language) {
+                Some(ClientSlot::Starting { reason, .. }) => reason.clone(),
+                _ => continue,
+            };
+            // Preserve the attempt token shape: spawn_client allocates a new
+            // one, so a stale result from the old launch cannot match it.
+            self.spawn_client(language, number, None, reason, cx);
+            self.refresh_status();
+            cx.notify();
+        }
+    }
+
+    fn tick_client_stability(&mut self) {
+        let now = Instant::now();
+        for (language, slot) in &self.clients {
+            if matches!(slot, ClientSlot::Ready { .. })
+                && let Some(backoff) = self.client_backoff.get_mut(language)
+            {
+                backoff.tick(now);
+            }
+        }
+    }
+
     fn on_client_ready(
         &mut self,
         language: Language,
@@ -1462,23 +1633,89 @@ impl IdeApp {
         if generation != self.project_generation {
             return;
         }
-        match self.clients.get(&language) {
+        let name = match self.clients.get(&language) {
             Some(ClientSlot::Starting {
-                attempt: current, ..
-            }) if *current == attempt => {}
+                attempt: current,
+                name,
+                ..
+            }) if *current == attempt => name.clone(),
             _ => return,
-        }
+        };
 
         match result {
             Ok((client, label)) => {
+                let now = Instant::now();
+                self.log_lsp("start", &format!("{label}: сервер готов"));
                 self.clients
                     .insert(language, ClientSlot::Ready { client, label });
+                self.client_backoff
+                    .entry(language)
+                    .or_default()
+                    .on_ready(now);
+                self.intelligence.lsp_errors.remove(&language);
                 self.sync_language_buffers(language, cx);
             }
-            Err(label) => {
-                self.clients.insert(language, ClientSlot::Failed(label));
+            Err(reason) => {
+                let reason = self.redact_lsp(&reason);
+                self.log_lsp("error", &format!("{name}: {reason}"));
+                self.schedule_retry(language, name, reason);
             }
         }
+        self.refresh_status();
+        cx.notify();
+    }
+
+    /// Restart the language server for the active buffer (or a specific
+    /// language from the problems panel) without reopening the project.
+    pub(super) fn restart_lsp(&mut self, language: Option<Language>, cx: &mut Context<Self>) {
+        let language = language
+            .or_else(|| {
+                self.active
+                    .and_then(|id| self.buffers.iter().find(|b| b.id == id))
+                    .map(|b| b.language)
+            })
+            .or_else(|| {
+                self.clients
+                    .keys()
+                    .copied()
+                    .find(|language| language.has_language_server())
+            })
+            .or_else(|| self.php.as_ref().map(|_| Language::Php))
+            .or_else(|| {
+                self.buffers
+                    .iter()
+                    .map(|b| b.language)
+                    .find(|language| language.has_language_server() || *language == Language::Php)
+            });
+        let Some(language) = language
+            .filter(|language| language.has_language_server() || *language == Language::Php)
+        else {
+            self.status = "Нет языкового сервера для перезапуска".into();
+            cx.notify();
+            return;
+        };
+        if language == Language::Php {
+            self.restart_php(cx);
+            return;
+        }
+        let name = self.client_name(language);
+        if matches!(self.clients.get(&language), Some(ClientSlot::Ready { .. })) {
+            self.clear_problems(language);
+            self.detach_providers(language, cx);
+            for index in 0..self.buffers.len() {
+                if self.buffers[index].language == language {
+                    self.buffers[index].opened = false;
+                }
+            }
+        }
+        self.clients.remove(&language);
+        if let Some(backoff) = self.client_backoff.get_mut(&language) {
+            backoff.reset();
+        }
+        self.intelligence.lsp_errors.remove(&language);
+        self.log_lsp("restart", &format!("{name}: перезапуск вручную"));
+        self.start_client(language, cx);
+        self.status = format!("{name} · перезапуск…");
         self.refresh_status();
         cx.notify();
     }
@@ -1487,6 +1724,9 @@ impl IdeApp {
     /// the editor providers. Buffers edited while the server was starting get
     /// their current text through `didOpen`.
     fn sync_language_buffers(&mut self, language: Language, cx: &mut Context<Self>) {
+        if language == Language::Php {
+            return;
+        }
         let Some(ClientSlot::Ready { client, .. }) = self.clients.get(&language) else {
             return;
         };
@@ -1510,7 +1750,7 @@ impl IdeApp {
                         self.buffers[index].synced_text = text;
                     }
                     Err(err) => {
-                        eprintln!("[corvus] didOpen failed: {err}");
+                        self.report_lsp_error(language, "didOpen", &err.to_string());
                         continue;
                     }
                 }
@@ -1544,21 +1784,29 @@ impl IdeApp {
         }
     }
 
-    /// Replace servers whose reader thread has ended. A couple of automatic
-    /// restarts cover transient crashes; a server that keeps dying is left off
-    /// and shown as failed in the status bar.
+    /// Replace servers whose reader thread has ended. Restarts use exponential
+    /// backoff and become `Failed` with a reason and the manual restart command
+    /// after the per-window limit.
     fn reap_dead_clients(&mut self, cx: &mut Context<Self>) {
-        let dead: Vec<Language> = self
+        let dead: Vec<(Language, String, String)> = self
             .clients
             .iter()
             .filter_map(|(language, slot)| match slot {
-                ClientSlot::Ready { client, .. } if !client.is_alive() => Some(*language),
+                ClientSlot::Ready { client, label, .. } if !client.is_alive() => {
+                    let tail = client.stderr_tail(3).join(" | ");
+                    let reason = if tail.trim().is_empty() {
+                        format!("{} неожиданно завершился", label)
+                    } else {
+                        format!("{} завершился: {tail}", label)
+                    };
+                    Some((*language, label.clone(), reason))
+                }
                 _ => None,
             })
             .collect();
 
-        for language in &dead {
-            let language = *language;
+        let had_dead = !dead.is_empty();
+        for (language, label, reason) in dead {
             self.clients.remove(&language);
             self.clear_problems(language);
             self.detach_providers(language, cx);
@@ -1567,6 +1815,8 @@ impl IdeApp {
                     self.buffers[index].opened = false;
                 }
             }
+            let reason = self.redact_lsp(&reason);
+            self.log_lsp("crash", &reason);
 
             // No tabs of this language are open: start a fresh server lazily
             // the next time one is opened instead of restarting now.
@@ -1575,38 +1825,39 @@ impl IdeApp {
                 .iter()
                 .any(|buffer| buffer.language == language)
             {
+                self.client_backoff.remove(&language);
+                self.intelligence.lsp_errors.remove(&language);
                 continue;
             }
-
-            let restarts = self.client_restarts.entry(language).or_insert(0);
-            if *restarts >= MAX_CLIENT_RESTARTS {
-                self.clients.insert(
-                    language,
-                    ClientSlot::Failed(format!("{} (падает)", workspace::server_name(language))),
-                );
-            } else {
-                *restarts += 1;
-                self.start_client(language, cx);
-            }
+            self.schedule_retry(language, label, reason);
         }
 
-        if !dead.is_empty() {
+        if had_dead {
             self.refresh_status();
             cx.notify();
         }
     }
 
     fn attach_providers(&self, buffer: &Buffer, client: Arc<LspClient>, cx: &mut Context<Self>) {
+        self.attach_backend_providers(buffer, crate::providers::Backend::Lsp(client), cx);
+    }
+
+    fn attach_backend_providers(
+        &self,
+        buffer: &Buffer,
+        backend: crate::providers::Backend,
+        cx: &mut Context<Self>,
+    ) {
         let providers = Rc::new(crate::providers::LspProviders {
             laravel: self.laravel.clone(),
             cache: Default::default(),
-            client,
+            backend,
             uri: buffer.uri.clone(),
             language_id: buffer.language.language_id().to_string(),
-            model: self
-                .model
-                .clone()
-                .filter(|_| !opencode::sensitive(&buffer.path)),
+            model: ai_runtime::model_for_path(&self.model, &buffer.path),
+            runtime: self.ai_runtime.clone(),
+            secret: self.ai_secret.clone(),
+            owner: Some(cx.weak_entity()),
             path_map: self.path_map.clone(),
         });
 
@@ -1637,6 +1888,7 @@ impl IdeApp {
             true
         });
 
+        let owner = cx.weak_entity();
         buffer.editor.update(cx, |state, cx| {
             let lsp = state.lsp_mut();
             lsp.completion_provider = Some(providers.clone());
@@ -1644,10 +1896,8 @@ impl IdeApp {
             if buffer.language == Language::Go {
                 lsp.inlay_hint_provider = Some(providers.clone());
             }
-            lsp.code_action_providers = vec![Rc::new(changes::Actions::new(
-                providers.clone(),
-                buffer.path.clone(),
-            ))];
+            lsp.code_action_providers =
+                vec![Rc::new(changes::Actions::new(providers.clone(), owner))];
             lsp.definition_provider = Some(providers);
             lsp.show_document = Some(show_document);
             // Providers attached after the first paint need an explicit
@@ -1713,6 +1963,10 @@ impl IdeApp {
         }
     }
 
+    fn order_tabs(&mut self) {
+        self.buffers
+            .sort_by_key(|b| !self.tools.pinned.contains(&b.id));
+    }
     fn cycle_tab(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(current) = self
             .active
@@ -1734,13 +1988,25 @@ impl IdeApp {
             return;
         };
 
-        if self.buffers[index].opened
+        let mut php_close = None;
+        if self.buffers[index].language == Language::Php {
+            let path = self.buffers[index].path.clone();
+            if let Some(php) = &mut self.php {
+                let token = php.engine.did_close_begin(&path);
+                php.note_close(&path);
+                php_close = Some((path.clone(), token));
+            }
+            self.forget_php_problems(&path);
+        } else if self.buffers[index].opened
             && let Some(ClientSlot::Ready { client, .. }) =
                 self.clients.get(&self.buffers[index].language)
         {
             let _ = client.did_close(&self.buffers[index].uri);
         }
 
+        if let Some(close) = php_close {
+            self.finish_php_close(vec![close], cx);
+        }
         self.buffers.remove(index);
         self.tools.forget(id);
         self.checkpoint(true, false, cx);
@@ -1768,16 +2034,30 @@ impl IdeApp {
         }
     }
 
-    fn close_all_buffers(&mut self, _cx: &mut Context<Self>) {
+    fn close_all_buffers(&mut self, cx: &mut Context<Self>) {
         let buffers = std::mem::take(&mut self.buffers);
+        let php_engine = self.php.as_ref().map(|php| php.engine.clone());
+        let mut php_closes = Vec::new();
         for buffer in buffers {
-            if buffer.opened
+            if buffer.language == Language::Php {
+                if let Some(engine) = &php_engine {
+                    let token = engine.did_close_begin(&buffer.path);
+                    php_closes.push((buffer.path.clone(), token));
+                    if let Some(php) = &mut self.php {
+                        php.note_close(&buffer.path);
+                    }
+                }
+            } else if buffer.opened
                 && let Some(ClientSlot::Ready { client, .. }) = self.clients.get(&buffer.language)
             {
                 let _ = client.did_close(&buffer.uri);
             }
             drop(buffer._subscription);
         }
+        if let Some(php) = &mut self.php {
+            php.diagnostics_dirty = true;
+        }
+        self.finish_php_close(php_closes, cx);
         self.active = None;
     }
 
@@ -1792,21 +2072,36 @@ impl IdeApp {
 
     fn on_edit(&mut self, id: u64, cx: &mut Context<Self>) {
         let start = std::time::Instant::now();
-        let Some(buffer) = self.buffers.iter_mut().find(|b| b.id == id) else {
+        let Some(index) = self.buffers.iter().position(|b| b.id == id) else {
             return;
         };
-        buffer.version += 1;
-        let text = buffer.editor.read(cx).text();
-        buffer.dirty = text != buffer.saved_text.as_str();
+        let text = {
+            let buffer = &mut self.buffers[index];
+            buffer.version += 1;
+            let text = buffer.editor.read(cx).text().to_string();
+            buffer.dirty = text != buffer.saved_text.as_str();
+            buffer.autosave_at = (self.preferences.autosave && buffer.dirty && !buffer.recovered)
+                .then(|| start + Duration::from_secs(3));
+            text
+        };
         self.recovery.changed = true;
-        if buffer.opened
-            && let Some(ClientSlot::Ready { client, .. }) = self.clients.get(&buffer.language)
+        let language = self.buffers[index].language;
+        let path = self.buffers[index].path.clone();
+        let mut lsp_error = None;
+        if language == Language::Php {
+            if let Some(php) = &mut self.php {
+                let diagnostics = php.engine.did_change(&path, &text);
+                php.note_change(&path, diagnostics);
+            }
+            self.buffers[index].synced_text = text.clone();
+        } else if self.buffers[index].opened
+            && let Some(ClientSlot::Ready { client, .. }) = self.clients.get(&language)
         {
+            let buffer = &mut self.buffers[index];
             let result = match client.sync_kind() {
                 SyncKind::Incremental => {
-                    let text = text.to_string();
                     let change = change_between(&buffer.synced_text, &text);
-                    buffer.synced_text = text;
+                    buffer.synced_text = text.clone();
                     match change {
                         Some(change) => {
                             client.did_change_incremental(&buffer.uri, buffer.version, &[change])
@@ -1814,18 +2109,24 @@ impl IdeApp {
                         None => Ok(()),
                     }
                 }
-                SyncKind::Full => client.did_change(&buffer.uri, buffer.version, &text.to_string()),
+                SyncKind::Full => client.did_change(&buffer.uri, buffer.version, &text),
                 SyncKind::None => Ok(()),
             };
             if let Err(err) = result {
-                eprintln!("[corvus] didChange failed: {err}");
+                lsp_error = Some(err.to_string());
             }
+        }
+        if let Some(err) = lsp_error {
+            self.report_lsp_error(language, "didChange", &err);
         }
         self.mark_changes(id, false, cx);
         if self.active == Some(id) {
             self.refresh_status();
         }
         self.tools.edit_us = start.elapsed().as_micros();
+        self.tools
+            .input
+            .push(self.tools.edit_us.min(u32::MAX as u128) as u32);
         cx.notify();
     }
 
@@ -1837,10 +2138,39 @@ impl IdeApp {
             return;
         };
 
-        let (language, uri, last_signature) = {
+        let (language, uri, last_signature, path) = {
             let buffer = &self.buffers[index];
-            (buffer.language, buffer.uri.clone(), buffer.diagnostics)
+            (
+                buffer.language,
+                buffer.uri.clone(),
+                buffer.diagnostics,
+                buffer.path.clone(),
+            )
         };
+        if language == Language::Php {
+            let Some(php) = &self.php else {
+                return;
+            };
+            let raw = match php.cached_diagnostics(&path) {
+                Some(diagnostics) => diagnostics.clone(),
+                None => php.engine.diagnostics(&path),
+            };
+            let signature = diagnostics_signature(&raw);
+            if signature == last_signature {
+                return;
+            }
+            self.buffers[index].diagnostics = signature;
+            let text = self.buffers[index].editor.read(cx).text().clone();
+            let diagnostics = editor_diagnostics(&text, raw);
+            self.buffers[index].editor.update(cx, |state, cx| {
+                if let Some(set) = state.diagnostics_mut() {
+                    set.clear();
+                    set.extend(diagnostics);
+                }
+                cx.notify();
+            });
+            return;
+        }
         if uri.is_empty() {
             return;
         }
@@ -1849,37 +2179,18 @@ impl IdeApp {
         };
         let client = client.clone();
         let raw = client.diagnostics(&uri);
-        let signature = {
-            let serialized = serde_json::to_string(&raw).unwrap_or_default();
-            let mut hasher = DefaultHasher::new();
-            serialized.hash(&mut hasher);
-            hasher.finish()
-        };
+        let signature = diagnostics_signature(&raw);
         if signature == last_signature {
             return;
         }
         self.buffers[index].diagnostics = signature;
 
         let text = self.buffers[index].editor.read(cx).text().clone();
-        let mut diagnostics = Vec::new();
-        for value in raw {
-            let Ok(diagnostic) = serde_json::from_value::<lsp_types::Diagnostic>(value) else {
-                continue;
-            };
-
-            let start = lsp_position_to_char(&text, &diagnostic.range.start);
-            let end = lsp_position_to_char(&text, &diagnostic.range.end);
-            let severity = match diagnostic.severity {
-                Some(lsp_types::DiagnosticSeverity::ERROR) => DiagnosticSeverity::Error,
-                Some(lsp_types::DiagnosticSeverity::WARNING) => DiagnosticSeverity::Warning,
-                Some(lsp_types::DiagnosticSeverity::INFORMATION) => DiagnosticSeverity::Info,
-                Some(lsp_types::DiagnosticSeverity::HINT) => DiagnosticSeverity::Hint,
-                _ => DiagnosticSeverity::Warning,
-            };
-
-            diagnostics
-                .push(Diagnostic::new(start..end, diagnostic.message).with_severity(severity));
-        }
+        let items: Vec<lsp_types::Diagnostic> = raw
+            .into_iter()
+            .filter_map(|value| serde_json::from_value(value).ok())
+            .collect();
+        let diagnostics = editor_diagnostics(&text, items);
 
         self.buffers[index].editor.update(cx, |state, cx| {
             if let Some(set) = state.diagnostics_mut() {
@@ -1891,31 +2202,67 @@ impl IdeApp {
     }
 
     fn client_label(&self, language: Language) -> String {
+        if language == Language::Php {
+            return self
+                .php
+                .as_ref()
+                .map(|php| php.status_label())
+                .unwrap_or_else(|| "PHP · встроенный движок".into());
+        }
+        let now = Instant::now();
         match self.clients.get(&language) {
-            Some(ClientSlot::Starting { label, .. }) => label.clone(),
-            Some(ClientSlot::Ready { label, .. }) => label.clone(),
-            Some(ClientSlot::Failed(label)) => label.clone(),
+            Some(ClientSlot::Starting {
+                name,
+                number,
+                retry_at,
+                reason,
+                ..
+            }) => {
+                if let Some(at) = retry_at {
+                    let remaining = at.saturating_duration_since(now);
+                    let mut text = format!(
+                        "{name} · перезапуск через {}",
+                        lsp_state::retry_caption(remaining)
+                    );
+                    if *number > 1 {
+                        text.push_str(&format!(" · попытка {number}"));
+                    }
+                    if let Some(reason) = reason {
+                        text.push_str(&format!(" · {}", lsp_short(reason, 40)));
+                    }
+                    text
+                } else if *number > 1 {
+                    format!("{name} · запускается… (попытка {number})")
+                } else {
+                    format!("{name} · запускается…")
+                }
+            }
+            Some(ClientSlot::Ready { label, .. }) => {
+                if let Some(error) = self.intelligence.lsp_errors.get(&language) {
+                    format!("{label} · ошибка: {}", lsp_short(error, 60))
+                } else {
+                    label.clone()
+                }
+            }
+            Some(ClientSlot::Failed { name, message }) => {
+                format!("{name}: ошибка: {}", lsp_short(message, 70))
+            }
             None if !language.has_language_server() => "—".to_string(),
             None => "сервер не запущен".to_string(),
         }
     }
 
-    fn refresh_status(&mut self) {
+    pub(crate) fn refresh_status(&mut self) {
         let status = if let Some(buffer) = self
             .active
             .and_then(|id| self.buffers.iter().find(|buffer| buffer.id == id))
         {
             let label = self.client_label(buffer.language);
             format!(
-                "{}  ·  {}  ·  {}  ·  AI: {}{}",
+                "{}  ·  {}  ·  {}{}",
                 buffer.path.display(),
-                buffer.language.language_id(),
                 label,
-                if self.model.is_some() {
-                    "вкл"
-                } else {
-                    "выкл"
-                },
+                self.ai_status(),
                 if buffer.dirty {
                     "  ·  не сохранено"
                 } else {
@@ -1923,9 +2270,18 @@ impl IdeApp {
                 }
             )
         } else if let Some(root) = &self.root {
-            format!("{}  ·  файл не открыт", root.display())
+            let php = self
+                .php
+                .as_ref()
+                .map(|php| format!("  ·  {}", php.status_label()))
+                .unwrap_or_default();
+            format!(
+                "{}  ·  файл не открыт{php}  ·  {}",
+                root.display(),
+                self.ai_status()
+            )
         } else {
-            "Проект не открыт".to_string()
+            format!("Проект не открыт  ·  {}", self.ai_status())
         };
         self.status = status;
     }
@@ -1940,90 +2296,22 @@ impl IdeApp {
                     .unwrap_or_else(|| root.display().to_string())
             })
             .unwrap_or_else(|| "Проект не открыт".to_string());
-        let file = self
-            .active
-            .and_then(|id| self.buffers.iter().find(|buffer| buffer.id == id))
-            .and_then(|buffer| buffer.path.file_name())
-            .map(|name| name.to_string_lossy().into_owned());
-        let title = match file {
-            Some(file) => format!("{file} — {project}"),
-            None => project,
-        };
-
         let title_bar = TitleBar::new().on_close_window(cx.listener(|this, _, window, cx| {
             this.request_action(ActionAfterSave::Quit, window, cx);
         }));
+        let branch = &self.changes.branch;
         title_bar.child(
             h_flex()
                 .w_full()
                 .h_full()
                 .items_center()
-                .gap_2()
-                .pl(px(2.))
-                .child(
-                    h_flex()
-                        .flex_shrink_0()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            Icon::new(IconName::Bird)
-                                .with_size(px(16.))
-                                .text_color(cx.theme().blue),
-                        )
-                        .child(Label::new("CorvusIDE").text_sm().font_semibold()),
-                )
-                .child(
-                    div()
-                        .w(px(1.))
-                        .h(px(14.))
-                        .flex_shrink_0()
-                        .bg(cx.theme().title_bar_border),
-                )
-                .child(
-                    div()
-                        .h(px(26.))
-                        .w(px(216.))
-                        .flex_shrink_0()
-                        .child(self.menu_bar.clone()),
-                )
-                .child(self.recent_button(cx))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .flex()
-                        .justify_center()
-                        .px_4()
-                        .child(
-                            Label::new(title)
-                                .text_xs()
-                                .truncate()
-                                .text_color(cx.theme().muted_foreground),
-                        ),
-                )
-                .when(self.root.is_some(), |bar| {
-                    bar.child(
-                        Button::new("title-search")
-                            .icon(IconName::Search)
-                            .ghost()
-                            .small()
-                            .selected(
-                                self.sidebar_visible && self.sidebar_view == SidebarView::Search,
-                            )
-                            .tooltip("Поиск по проекту (Ctrl+Shift+F)")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.toggle_sidebar_view(SidebarView::Search, window, cx)
-                            })),
-                    )
-                })
-                .child(self.settings_button(cx))
-                .child(
-                    Button::new("title-save")
-                        .icon(IconName::Save)
-                        .ghost()
-                        .small()
-                        .tooltip("Сохранить (Ctrl+S)")
-                        .on_click(cx.listener(|this, _, window, cx| this.save_active(window, cx))),
+                .gap_1()
+                .px_2()
+                .child(self.main_menu(cx))
+                .child(self.recent_button(project, cx))
+                .when(
+                    !branch.is_empty() && branch != "Git недоступен",
+                    |bar| bar.child(self.branch_menu("title-branch", 36, cx)),
                 ),
         )
     }
@@ -2034,10 +2322,9 @@ impl IdeApp {
     fn editor_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let this = cx.weak_entity();
         let active = self.active;
-        let mut ordered = self.buffers.iter().collect::<Vec<_>>();
-        ordered.sort_by_key(|b| !self.tools.pinned.contains(&b.id));
-        let tabs = ordered
-            .into_iter()
+        let tabs = self
+            .buffers
+            .iter()
             .map(|buffer| {
                 let id = buffer.id;
                 let is_active = active == Some(id);
@@ -2063,6 +2350,22 @@ impl IdeApp {
 
                 let mut tab = div()
                     .id(("buffer-tab", id))
+                    .on_drag(DraggedTab(id, name.clone()), |tab, _, _, cx| {
+                        cx.new(|_| tab.clone())
+                    })
+                    .on_drop(cx.listener(move |this, tab: &DraggedTab, _, cx| {
+                        let Some(from) = this.buffers.iter().position(|b| b.id == tab.0) else {
+                            return;
+                        };
+                        let Some(to) = this.buffers.iter().position(|b| b.id == id) else {
+                            return;
+                        };
+                        let b = this.buffers.remove(from);
+                        this.buffers.insert(to, b);
+                        this.order_tabs();
+                        this.persist(cx);
+                        cx.notify();
+                    }))
                     .relative()
                     .h_full()
                     .min_w(px(120.))
@@ -2735,7 +3038,7 @@ impl IdeApp {
         let tree_view = tree_view.context_menu(move |_, entry, menu, _, _| {
             Self::file_menu(view.clone(), menu, &entry.item().id, &root)
         });
-        let mut sidebar = v_flex().w_full().h_full().bg(cx.theme().sidebar).child(
+        let sidebar = v_flex().w_full().h_full().bg(cx.theme().sidebar).child(
             h_flex()
                 .h(px(38.))
                 .px_3()
@@ -2768,25 +3071,10 @@ impl IdeApp {
                 ),
         );
 
-        let wsl_buttons = self.wsl_buttons(cx);
-        if !wsl_buttons.is_empty() {
-            sidebar = sidebar.child(
-                h_flex()
-                    .px_2()
-                    .py_2()
-                    .gap_1()
-                    .flex_wrap()
-                    .children(wsl_buttons),
-            );
-        }
-
         sidebar.child(div().flex_1().min_h(px(0.)).child(tree_view))
     }
 
-    /// The narrow icon strip left of the view container, VS Code style.
-    fn activity_bar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let files_active = self.sidebar_visible && self.sidebar_view == SidebarView::Files;
-
+    fn activity_strip(cx: &App) -> Div {
         v_flex()
             .w(px(panels::ACTIVITY_WIDTH))
             .h_full()
@@ -2795,8 +3083,13 @@ impl IdeApp {
             .gap_1()
             .py_2()
             .bg(cx.theme().sidebar)
-            .border_r_1()
             .border_color(cx.theme().border)
+    }
+
+    fn left_activity_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let files_active = self.sidebar_visible && self.sidebar_view == SidebarView::Files;
+        Self::activity_strip(cx)
+            .border_r_1()
             .child(
                 self.activity_item(IconName::Files, files_active, cx)
                     .id("activity-files")
@@ -2819,6 +3112,12 @@ impl IdeApp {
                     }),
                 ),
             )
+            .into_any_element()
+    }
+
+    fn right_activity_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        Self::activity_strip(cx)
+            .border_l_1()
             .child(
                 self.activity_item(IconName::Bot, self.oc_visible(), cx)
                     .id("activity-opencode")
@@ -2888,54 +3187,18 @@ impl IdeApp {
             .child(content)
             .into_any_element()
     }
-
-    fn wsl_buttons(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        if !cfg!(windows) {
-            return Vec::new();
-        }
-
-        match &self.wsl {
-            None => vec![
-                Button::new("wsl-discover")
-                    .label(if self.wsl_loading {
-                        "WSL: поиск…"
-                    } else {
-                        "WSL…"
-                    })
-                    .on_click(cx.listener(|this, _, window, cx| this.load_wsl(window, cx)))
-                    .into_any_element(),
-            ],
-            Some(distros) if distros.is_empty() => {
-                vec![Label::new("WSL: нет дистрибутивов").into_any_element()]
-            }
-            Some(distros) => distros
-                .iter()
-                .enumerate()
-                .filter_map(|(index, distro)| {
-                    let home = distro.home.clone()?;
-                    Some(
-                        Button::new(("wsl", index))
-                            .label(distro.name.clone())
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_project(home.clone(), None, window, cx);
-                            }))
-                            .into_any_element(),
-                    )
-                })
-                .collect(),
-        }
-    }
 }
 
 impl Render for IdeApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let layout = self.panel_layout(window);
         let terminal = self.terminal_visible.then(|| {
+            let panel_size = size(px(layout.terminal_width), px(layout.terminal));
             if let Some(term) = &self.terminal
-                && term.read(cx).panel_height != layout.terminal
+                && term.read(cx).panel_size != panel_size
             {
                 term.update(cx, |term, cx| {
-                    term.panel_height = layout.terminal;
+                    term.panel_size = panel_size;
                     cx.notify();
                 });
             }
@@ -2992,12 +3255,15 @@ impl Render for IdeApp {
                     .into_any_element()
             };
 
-            let mut main = h_flex().flex_1().min_h(px(0.)).child(self.activity_bar(cx));
+            let mut main = h_flex()
+                .flex_1()
+                .min_h(px(0.))
+                .child(self.left_activity_bar(cx));
             if self.sidebar_visible {
                 let sidebar = self.view_container(cx);
                 main = main.child(self.resizable_panel(self.left_panel(), layout, sidebar, cx));
             }
-            main.child(
+            let main = main.child(
                 v_flex()
                     .flex_1()
                     .min_w(px(0.))
@@ -3005,12 +3271,24 @@ impl Render for IdeApp {
                     .child(self.editor_tabs(cx))
                     .children(if db { None } else { self.breadcrumb(cx) })
                     .child(if db { pane } else { self.with_split(pane, cx) }),
-            )
-            .children(
-                self.oc_panel(layout.chat, cx)
-                    .map(|chat| self.resizable_panel(panels::Panel::Chat, layout, chat, cx)),
-            )
-            .into_any_element()
+            );
+            h_flex()
+                .flex_1()
+                .min_h(px(0.))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .h_full()
+                        .child(main)
+                        .children(terminal),
+                )
+                .children(
+                    self.oc_panel(layout.chat, cx)
+                        .map(|chat| self.resizable_panel(panels::Panel::Chat, layout, chat, cx)),
+                )
+                .child(self.right_activity_bar(cx))
+                .into_any_element()
         } else {
             v_flex()
                 .flex_1()
@@ -3023,7 +3301,6 @@ impl Render for IdeApp {
                         .label("Открыть папку…")
                         .on_click(cx.listener(|this, _, window, cx| this.pick_folder(window, cx))),
                 )
-                .children(self.wsl_buttons(cx))
                 .into_any_element()
         };
 
@@ -3031,6 +3308,7 @@ impl Render for IdeApp {
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
+            .track_focus(&self.menu_focus)
             .on_action(cx.listener(|a, _: &DebugStart, w, c| a.debug_command("continue", w, c)))
             .on_action(cx.listener(|a, _: &DebugStop, w, c| a.debug_command("stop", w, c)))
             .on_action(cx.listener(|a, _: &DebugNext, w, c| a.debug_command("next", w, c)))
@@ -3095,6 +3373,11 @@ impl Render for IdeApp {
             .on_action(cx.listener(|this, _: &FormatFile, window, cx| {
                 this.run_command(intelligence::Command::Format, window, cx)
             }))
+            .on_action(cx.listener(|this, slot: &Shortcut, w, c| this.run_shortcut(slot.0, w, c)))
+            .on_action(cx.listener(|this, _: &OpenSettings, w, c| this.open_settings(w, c)))
+            .on_action(cx.listener(|this, _: &ZoomIn, _, c| this.zoom(1, c)))
+            .on_action(cx.listener(|this, _: &ZoomOut, _, c| this.zoom(-1, c)))
+            .on_action(cx.listener(|this, _: &ZoomReset, _, c| this.zoom(0, c)))
             .on_action(cx.listener(|this, _: &SaveAll, window, cx| {
                 this.request_action(ActionAfterSave::SaveAll, window, cx)
             }))
@@ -3121,16 +3404,22 @@ impl Render for IdeApp {
             }))
             .child(self.title_bar(cx))
             .child(content)
-            .children(terminal)
             .children(quick_open)
-            .child(StatusBar::new().left(Label::new(
-                if self.changes.branch.is_empty() || self.changes.branch == "Git недоступен"
-                {
-                    self.status.clone()
-                } else {
-                    format!("⑂  {}    ·    {}", self.changes.branch, self.status)
-                },
-            )))
+            .child(
+                StatusBar::new()
+                    .left(Label::new(self.status.clone()).truncate())
+                    .when_some(self.active_editor(), |bar, editor| {
+                        let syntax = editor.read(cx).language_name();
+                        bar.right(
+                            Button::new("syntax")
+                                .xsmall()
+                                .ghost()
+                                .label(crate::languages::caption(&syntax))
+                                .tooltip("Изменить подсветку синтаксиса")
+                                .on_click(cx.listener(|a, _, w, c| a.pick_syntax(w, c))),
+                        )
+                    }),
+            )
     }
 }
 
@@ -3162,35 +3451,6 @@ fn focus_editor(editor: &Entity<EditorState>, window: &mut Window, cx: &mut Cont
     });
 }
 
-/// Write through a sibling temp file so an interrupted save does not truncate
-/// the original. Falls back to a direct write where rename-over-existing is not
-/// supported (some WSL shares).
-fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "buffer".to_string());
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or_default();
-    let temp = parent.join(format!(".{name}.corvus-{stamp}.tmp"));
-
-    fs::write(&temp, text)?;
-    if let Ok(metadata) = fs::metadata(path) {
-        let _ = fs::set_permissions(&temp, metadata.permissions());
-    }
-
-    if fs::rename(&temp, path).is_ok() {
-        return Ok(());
-    }
-
-    let result = fs::write(path, text);
-    let _ = fs::remove_file(&temp);
-    result
-}
-
 /// Spawn and initialize a server. Runs on `smol::unblock`, never on the UI
 /// thread.
 fn launch_client(launch: ClientLaunch) -> std::result::Result<(Arc<LspClient>, String), String> {
@@ -3209,119 +3469,60 @@ fn launch_client(launch: ClientLaunch) -> std::result::Result<(Arc<LspClient>, S
             };
             let label = server.label.clone();
             let root_uri = map.unix_uri(&unix_root);
-            let client = LspClient::spawn_command(server.command).map_err(|err| {
-                eprintln!("[corvus] failed to spawn {label}: {err}");
-                format!("{label} (ошибка)")
-            })?;
+            let client = LspClient::spawn_command(server.command)
+                .map_err(|err| format!("не удалось запустить: {err}"))?;
             client.initialize_with_root_uri(&root_uri).map_err(|err| {
-                eprintln!("[corvus] initialize failed for {label}: {err}");
-                format!("{label} (ошибка)")
+                let tail = client.stderr_tail(3).join(" | ");
+                if tail.is_empty() {
+                    format!("ошибка initialize: {err}")
+                } else {
+                    format!("ошибка initialize: {err}; stderr: {tail}")
+                }
             })?;
             Ok((Arc::new(client), label))
         }
         ClientLaunch::Local { root, language } => {
-            let Some(spec) =
-                crate::portable::server(language).or_else(|| project::server_for(language))
-            else {
+            let Some(spec) = project::server_for(language) else {
                 return Err("нет языкового сервера".to_string());
             };
             let label = spec.command.clone();
-            let client = LspClient::spawn(&spec.command, &spec.args, &root).map_err(|err| {
-                eprintln!("[corvus] failed to spawn {label}: {err}");
-                format!("{label} (ошибка)")
-            })?;
+            let client = LspClient::spawn(&spec.command, &spec.args, &root)
+                .map_err(|err| format!("не удалось запустить: {err}"))?;
             client.initialize(&root).map_err(|err| {
-                eprintln!("[corvus] initialize failed for {label}: {err}");
-                format!("{label} (ошибка)")
+                let tail = client.stderr_tail(3).join(" | ");
+                if tail.is_empty() {
+                    format!("ошибка initialize: {err}")
+                } else {
+                    format!("ошибка initialize: {err}; stderr: {tail}")
+                }
             })?;
             Ok((Arc::new(client), label))
         }
     }
 }
 
-/// Map a URI from `window/showDocument` back to a file path.
-fn target_path(map: &Option<workspace::WslPathMap>, uri: &lsp_types::Uri) -> Option<PathBuf> {
-    let value = uri.as_str();
-    if let Some(map) = map
-        && let Some(path) = map.path_from_uri(value)
-    {
-        return Some(path);
-    }
-    let url = url::Url::parse(value).ok()?;
-    if let Some(map) = map
-        && url.scheme() == "file"
-        && url.host_str().is_none()
-    {
-        let path = percent_encoding::percent_decode_str(url.path())
-            .decode_utf8()
-            .ok()?;
-        return Some(map.windows_path(&path));
-    }
-    url.to_file_path().ok()
+fn diagnostics_signature<T: serde::Serialize>(value: &T) -> u64 {
+    let serialized = serde_json::to_string(value).unwrap_or_default();
+    let mut hasher = DefaultHasher::new();
+    serialized.hash(&mut hasher);
+    hasher.finish()
 }
 
-/// Build the smallest ranged change between two snapshots of the document.
-///
-/// A multi-cursor edit becomes one range spanning both cursors; that is still
-/// a valid incremental update and keeps the protocol traffic small compared to
-/// sending the whole document on every keystroke.
-fn change_between(old: &str, new: &str) -> Option<TextChange> {
-    if old == new {
-        return None;
+fn editor_diagnostics(text: &Rope, raw: Vec<lsp_types::Diagnostic>) -> Vec<Diagnostic> {
+    let mut diagnostics = Vec::new();
+    for diagnostic in raw {
+        let start = lsp_position_to_char(text, &diagnostic.range.start);
+        let end = lsp_position_to_char(text, &diagnostic.range.end);
+        let severity = match diagnostic.severity {
+            Some(lsp_types::DiagnosticSeverity::ERROR) => DiagnosticSeverity::Error,
+            Some(lsp_types::DiagnosticSeverity::WARNING) => DiagnosticSeverity::Warning,
+            Some(lsp_types::DiagnosticSeverity::INFORMATION) => DiagnosticSeverity::Info,
+            Some(lsp_types::DiagnosticSeverity::HINT) => DiagnosticSeverity::Hint,
+            _ => DiagnosticSeverity::Warning,
+        };
+        diagnostics.push(Diagnostic::new(start..end, diagnostic.message).with_severity(severity));
     }
-
-    let old_bytes = old.as_bytes();
-    let new_bytes = new.as_bytes();
-
-    let mut prefix = 0;
-    let limit = old_bytes.len().min(new_bytes.len());
-    while prefix < limit && old_bytes[prefix] == new_bytes[prefix] {
-        prefix += 1;
-    }
-    while prefix > 0 && !(old.is_char_boundary(prefix) && new.is_char_boundary(prefix)) {
-        prefix -= 1;
-    }
-
-    let mut suffix = 0;
-    while suffix < old_bytes.len() - prefix
-        && suffix < new_bytes.len() - prefix
-        && old_bytes[old_bytes.len() - 1 - suffix] == new_bytes[new_bytes.len() - 1 - suffix]
-    {
-        suffix += 1;
-    }
-    while suffix > 0
-        && !(old.is_char_boundary(old.len() - suffix) && new.is_char_boundary(new.len() - suffix))
-    {
-        suffix -= 1;
-    }
-
-    let (start_line, start_character) = position_at(old, prefix);
-    let (end_line, end_character) = position_at(old, old.len() - suffix);
-    Some(TextChange {
-        start_line,
-        start_character,
-        end_line,
-        end_character,
-        text: new[prefix..new.len() - suffix].to_string(),
-    })
-}
-
-/// Convert a UTF-16 LSP position into the char-based position the editor uses.
-fn lsp_position_to_char(rope: &Rope, position: &lsp_types::Position) -> Position {
-    let row = (position.line as usize).min(rope.lines_len().saturating_sub(1));
-    let line = rope.slice_line(row);
-    let byte = line.utf16_to_byte_idx(position.character as usize);
-    let character = line.byte_to_char_idx(byte);
-    Position::new(row as u32, character as u32)
-}
-
-/// Zero-based line and character position of a byte offset.
-fn position_at(text: &str, byte: usize) -> (u32, u32) {
-    let before = &text[..byte];
-    let line = before.bytes().filter(|byte| *byte == b'\n').count() as u32;
-    let line_start = before.rfind('\n').map(|index| index + 1).unwrap_or(0);
-    let character = before[line_start..].encode_utf16().count() as u32;
-    (line, character)
+    diagnostics
 }
 
 fn file_icon(path: &Path, cx: &App) -> (IconName, Hsla) {
@@ -3355,163 +3556,38 @@ fn file_icon(path: &Path, cx: &App) -> (IconName, Hsla) {
         }
         "zip" | "gz" | "tar" | "xz" | "7z" => (IconName::FileArchive, cx.theme().yellow),
         "lock" => (IconName::FileLock, cx.theme().muted_foreground),
-        _ => (IconName::File, cx.theme().muted_foreground),
+        _ => match Language::from_path(path) {
+            Language::Other => (IconName::File, cx.theme().muted_foreground),
+            Language::Yaml
+            | Language::Ini
+            | Language::Toml
+            | Language::GitIgnore
+            | Language::Dockerfile
+            | Language::GoMod
+            | Language::Make
+            | Language::CMake => (IconName::FileCog, cx.theme().blue),
+            Language::GoSum => (IconName::FileLock, cx.theme().muted_foreground),
+            Language::Json => (IconName::FileBraces, cx.theme().yellow),
+            Language::PowerShell | Language::Bash => (IconName::FileTerminal, cx.theme().green),
+            _ => (IconName::FileCode, cx.theme().cyan),
+        },
     }
 }
 
-/// Split a quick-open path into `(text, matched, is_file_name)` runs so the
-/// directory can be muted, the file name brightened and matched characters
-/// highlighted without a text-span API.
-fn path_runs(path: &str, positions: &[usize]) -> Vec<(String, bool, bool)> {
-    let chars: Vec<char> = path.chars().collect();
-    let name_start = chars
-        .iter()
-        .rposition(|ch| *ch == '/')
-        .map_or(0, |index| index + 1);
-
-    let mut runs: Vec<(String, bool, bool)> = Vec::new();
-    for (index, ch) in chars.iter().enumerate() {
-        let matched = positions.contains(&index);
-        let is_name = index >= name_start;
-        match runs.last_mut() {
-            Some((text, run_matched, run_name))
-                if *run_matched == matched && *run_name == is_name =>
-            {
-                text.push(*ch);
-            }
-            _ => runs.push((ch.to_string(), matched, is_name)),
-        }
+#[derive(Clone)]
+struct DraggedTab(u64, String);
+impl Render for DraggedTab {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .bg(cx.theme().secondary)
+            .child(self.1.clone())
     }
-    runs
 }
-
-/// Group flat hits by file, preserving the order of first appearance.
-fn group_hits(results: &[Hit]) -> Vec<(String, Vec<usize>)> {
-    let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
-    for (index, hit) in results.iter().enumerate() {
-        match groups.iter_mut().find(|(path, _)| *path == hit.path) {
-            Some((_, indices)) => indices.push(index),
-            None => groups.push((hit.path.clone(), vec![index])),
-        }
-    }
-    groups
-}
-
-/// Child index (file headers included) of the selected result, for scrolling.
-fn search_child_index(results: &[Hit], selected: usize) -> usize {
-    let mut child = 0;
-    for (_, indices) in group_hits(results) {
-        child += 1; // file header
-        if let Some(position) = indices.iter().position(|index| *index == selected) {
-            return child + position;
-        }
-        child += indices.len();
-    }
-    0
-}
-
-/// Russian label for the number of results: 1 результат, 2–4 результата,
-/// 5+ результатов (11–14 — результатов).
-fn results_label(count: usize) -> String {
-    let last_two = count % 100;
-    let last = count % 10;
-    let word = if (11..=14).contains(&last_two) {
-        "результатов"
-    } else {
-        match last {
-            1 => "результат",
-            2..=4 => "результата",
-            _ => "результатов",
-        }
-    };
-    format!("{count} {word}")
-}
-
-/// Split a result line into `(text, matched)` runs so the match can be
-/// highlighted without a text-span API.
-fn highlight_runs(
-    text: &str,
-    query: &str,
-    case_sensitive: bool,
-    whole_word: bool,
-) -> Vec<(String, bool)> {
-    let Some((start, end)) = project_search::find_match(text, query, case_sensitive, whole_word)
-    else {
-        return vec![(text.to_string(), false)];
-    };
-
-    let mut runs = Vec::new();
-    if start > 0 {
-        runs.push((text[..start].to_string(), false));
-    }
-    runs.push((text[start..end].to_string(), true));
-    if end < text.len() {
-        runs.push((text[end..].to_string(), false));
-    }
-    runs
-}
-
-fn ai_enabled() -> bool {
-    ["IDE_AI_MODEL", "IDE_AI_BASE_URL", "IDE_AI_API_KEY"]
-        .iter()
-        .any(|key| std::env::var_os(key).is_some())
-}
-
-fn find_source_file(root: &Path, max_depth: usize) -> Option<PathBuf> {
-    fn walk(dir: &Path, depth: usize, max_depth: usize, found: &mut Option<PathBuf>) {
-        if depth > max_depth || found.is_some() {
-            return;
-        }
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return;
-        };
-        let mut entries: Vec<_> = entries.flatten().collect();
-        entries.sort_by_key(|entry| entry.file_name());
-
-        for entry in entries {
-            if found.is_some() {
-                return;
-            }
-            let path = entry.path();
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-
-            if name.starts_with('.')
-                || matches!(name.as_ref(), "target" | "vendor" | "node_modules" | "dist")
-            {
-                continue;
-            }
-
-            if path.is_dir() {
-                walk(&path, depth + 1, max_depth, found);
-            } else if matches!(
-                Language::from_path(&path),
-                Language::Go
-                    | Language::Php
-                    | Language::Html
-                    | Language::JavaScript
-                    | Language::Markdown
-            ) {
-                *found = Some(path);
-                return;
-            }
-        }
-    }
-
-    let mut found = None;
-    walk(root, 0, max_depth, &mut found);
-    found
-}
-
 #[cfg(test)]
-mod tests {
-    // Import only what the tests need: `use super::*` would also pull in the
-    // GPUI `#[test]` macro and shadow the built-in attribute.
-    use super::{
-        Rope, change_between, group_hits, highlight_runs, lsp_position_to_char, path_runs,
-        results_label, search_child_index, write_atomic,
-    };
-    use corvus_core::project_search::Hit;
+pub(super) mod tests {
     use std::{fs, path::PathBuf};
 
     pub(super) fn temp_dir(tag: &str) -> PathBuf {
@@ -3525,159 +3601,5 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
-    }
-
-    #[test]
-    fn atomic_write_replaces_existing_file() {
-        let dir = temp_dir("replace");
-        let path = dir.join("main.go");
-        fs::write(&path, "old").unwrap();
-
-        write_atomic(&path, "package main\n").unwrap();
-
-        assert_eq!(fs::read_to_string(&path).unwrap(), "package main\n");
-        fs::remove_dir_all(dir).ok();
-    }
-
-    #[test]
-    fn atomic_write_creates_new_file_and_leaves_no_temp() {
-        let dir = temp_dir("create");
-        let path = dir.join("new.go");
-
-        write_atomic(&path, "package new\n").unwrap();
-
-        assert_eq!(fs::read_to_string(&path).unwrap(), "package new\n");
-        let leftovers: Vec<_> = fs::read_dir(&dir)
-            .unwrap()
-            .flatten()
-            .filter(|entry| entry.file_name() != "new.go")
-            .collect();
-        assert!(leftovers.is_empty(), "temporary file was not cleaned up");
-        fs::remove_dir_all(dir).ok();
-    }
-
-    #[test]
-    fn splits_path_runs_for_highlighting() {
-        let runs = path_runs("src/app.rs", &[4, 5, 6]);
-        assert_eq!(
-            runs,
-            vec![
-                ("src/".to_string(), false, false),
-                ("app".to_string(), true, true),
-                (".rs".to_string(), false, true),
-            ]
-        );
-    }
-
-    #[test]
-    fn computes_incremental_insertion() {
-        let change = change_between("abc", "abXc").expect("one change");
-        assert_eq!(change.start_line, 0);
-        assert_eq!(change.start_character, 2);
-        assert_eq!(change.end_line, 0);
-        assert_eq!(change.end_character, 2);
-        assert_eq!(change.text, "X");
-    }
-
-    #[test]
-    fn computes_incremental_deletion() {
-        let change = change_between("abXc", "abc").expect("one change");
-        assert_eq!(change.start_character, 2);
-        assert_eq!(change.end_character, 3);
-        assert_eq!(change.text, "");
-    }
-
-    #[test]
-    fn computes_multiline_change_with_unicode() {
-        let change = change_between("a\nβc", "a\nβд").expect("one change");
-        assert_eq!(change.start_line, 1);
-        assert_eq!(change.start_character, 1);
-        assert_eq!(change.end_line, 1);
-        assert_eq!(change.end_character, 2);
-        assert_eq!(change.text, "д");
-    }
-
-    #[test]
-    fn change_positions_use_utf16_units() {
-        let change = change_between("a🎉b", "a🎉c").expect("one change");
-        assert_eq!(change.start_character, 3);
-        assert_eq!(change.end_character, 4);
-        assert_eq!(change.text, "c");
-    }
-
-    #[test]
-    fn identical_text_produces_no_change() {
-        assert!(change_between("same", "same").is_none());
-    }
-
-    #[test]
-    fn converts_utf16_positions_to_editor_chars() {
-        let rope = Rope::from_str("a🎉b");
-        let position = lsp_position_to_char(&rope, &lsp_types::Position::new(0, 3));
-        assert_eq!(position.line, 0);
-        assert_eq!(position.character, 2);
-    }
-
-    fn hit(path: &str, line: u32) -> Hit {
-        Hit {
-            path: path.to_string(),
-            line,
-            column: 1,
-            text: String::new(),
-        }
-    }
-
-    #[test]
-    fn groups_hits_by_file_and_counts_headers_for_scrolling() {
-        let results = vec![hit("src/a.rs", 1), hit("src/b.rs", 2), hit("src/a.rs", 3)];
-
-        let groups = group_hits(&results);
-        assert_eq!(groups.len(), 2);
-        assert_eq!(groups[0].0, "src/a.rs");
-        assert_eq!(groups[0].1, vec![0, 2]);
-        assert_eq!(groups[1].1, vec![1]);
-
-        // Children: header(a), hit0, hit2, header(b), hit1.
-        assert_eq!(search_child_index(&results, 0), 1);
-        assert_eq!(search_child_index(&results, 2), 2);
-        assert_eq!(search_child_index(&results, 1), 4);
-    }
-
-    #[test]
-    fn highlights_the_matched_run_case_insensitively() {
-        let runs = highlight_runs("let Needle = 1;", "needle", false, false);
-        assert_eq!(
-            runs,
-            vec![
-                ("let ".to_string(), false),
-                ("Needle".to_string(), true),
-                (" = 1;".to_string(), false),
-            ]
-        );
-        assert_eq!(
-            highlight_runs("nothing here", "needle", false, false),
-            vec![("nothing here".to_string(), false)]
-        );
-    }
-
-    #[test]
-    fn pluralises_result_counts() {
-        for (count, expected) in [
-            (0usize, "0 результатов"),
-            (1, "1 результат"),
-            (2, "2 результата"),
-            (4, "4 результата"),
-            (5, "5 результатов"),
-            (11, "11 результатов"),
-            (12, "12 результатов"),
-            (14, "14 результатов"),
-            (21, "21 результат"),
-            (22, "22 результата"),
-            (25, "25 результатов"),
-            (101, "101 результат"),
-            (111, "111 результатов"),
-        ] {
-            assert_eq!(results_label(count), expected);
-        }
     }
 }

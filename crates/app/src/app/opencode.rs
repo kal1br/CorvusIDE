@@ -2,13 +2,16 @@
 mod activity;
 mod chat;
 mod composer;
+mod images;
 mod protocol;
 mod subagents;
 mod tabs;
 mod transport;
+pub(super) use transport::local_executable;
 
-use super::{IdeApp, focus_editor, source_index};
+use super::{IdeApp, context, focus_editor, source_index};
 use crate::palette::cli;
+use corvus_core::project::Language;
 use gpui_kit::{
     assets::IconName,
     base::StyledExt as _,
@@ -48,6 +51,49 @@ struct Attachment {
     block: Value,
 }
 
+#[derive(Clone)]
+enum Suggestion {
+    Command(String),
+    File(String),
+    Retrieval {
+        path: String,
+        line: u32,
+        text: String,
+    },
+    Symbol {
+        path: PathBuf,
+        relative: String,
+        line: u32,
+        name: String,
+        kind: String,
+    },
+}
+
+impl Suggestion {
+    fn label(&self) -> String {
+        match self {
+            Self::Command(command) => command.clone(),
+            Self::File(path) => path.clone(),
+            Self::Retrieval { path, line, text } => {
+                format!("{path}:{line}: {}", compact(text, 48))
+            }
+            Self::Symbol {
+                relative,
+                line,
+                name,
+                kind,
+                ..
+            } => {
+                if kind.is_empty() {
+                    format!("{name} · {relative}:{line}")
+                } else {
+                    format!("{kind} {name} · {relative}:{line}")
+                }
+            }
+        }
+    }
+}
+
 pub(super) struct Panel {
     composer: composer::Composer,
     client: Client,
@@ -58,12 +104,11 @@ pub(super) struct Panel {
     scroll: ScrollHandle,
     selected: Option<usize>,
     show_context: bool,
-    show_tools: bool,
     _subscription: Subscription,
     _reader: Option<Task<()>>,
     _child_status: Task<()>,
     usage_reader: Option<Task<()>>,
-    suggestions: Vec<String>,
+    suggestions: Vec<Suggestion>,
     search: Option<Task<()>>,
 }
 
@@ -77,19 +122,7 @@ fn saved_usage(root: &Path, session: &str) -> Option<(u64, u64)> {
 }
 
 pub(super) fn sensitive(path: &Path) -> bool {
-    let name = path
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_lowercase();
-    name == ".env"
-        || name.starts_with(".env.")
-        || name.ends_with(".pem")
-        || name.ends_with(".key")
-        || matches!(
-            name.as_str(),
-            "id_rsa" | "id_ed25519" | "credentials.json" | "auth.json"
-        )
+    corvus_core::context::sensitive(path)
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -105,6 +138,12 @@ impl ChatMode {
             Self::Full => "Полный",
             Self::Compact => "Компактный",
         }
+    }
+    fn visible(self, messages: &[protocol::Message], i: usize) -> bool {
+        self.shows(&messages[i].role)
+            && !(i > 0
+                && matches!(messages[i].role, Role::Tool(_))
+                && matches!(messages[i - 1].role, Role::Tool(_)))
     }
     fn shows(self, role: &Role) -> bool {
         self == Self::Full || !matches!(role, Role::Tool(_) | Role::Thought)
@@ -122,7 +161,7 @@ impl HistoryRows {
             .iter()
             .enumerate()
             .rev()
-            .filter_map(|(i, m)| mode.shows(&m.role).then_some(i));
+            .filter_map(|(i, _)| mode.visible(messages, i).then_some(i));
         let mut indices: Vec<_> = visible.by_ref().take(limit).collect();
         let older = visible.next().is_some();
         indices.reverse();
@@ -164,9 +203,8 @@ impl Panel {
     fn reveal_message(&mut self, i: usize) {
         let mut rows = self.history_rows();
         if rows.older && i < rows.message(0) {
-            self.composer.history_limit = self.client.messages[i..]
-                .iter()
-                .filter(|m| self.composer.mode.shows(&m.role))
+            self.composer.history_limit = (i..self.client.messages.len())
+                .filter(|&j| self.composer.mode.visible(&self.client.messages, j))
                 .count()
                 + 8;
             rows = self.history_rows();
@@ -346,12 +384,10 @@ impl IdeApp {
                                 panel.visible = true;
                             }
                             if !follow {
-                                let added = panel
-                                    .client
-                                    .messages
-                                    .iter()
-                                    .skip(old_len)
-                                    .filter(|m| panel.composer.mode.shows(&m.role))
+                                let added = (old_len..panel.client.messages.len())
+                                    .filter(|&i| {
+                                        panel.composer.mode.visible(&panel.client.messages, i)
+                                    })
                                     .count();
                                 panel.composer.history_limit =
                                     panel.composer.history_limit.max(80) + added;
@@ -390,7 +426,6 @@ impl IdeApp {
             scroll: ScrollHandle::new(),
             selected: None,
             show_context: false,
-            show_tools: false,
             _reader: reader,
             _child_status: subagents::watch_status(cx),
             usage_reader: None,
@@ -532,6 +567,7 @@ impl IdeApp {
         let focused = window.focused(cx);
         let mut conflicts = vec![];
         let mut refreshed = vec![];
+        let php_engine = self.php.as_ref().map(|php| php.engine.clone());
         for DiskChange { id, saved, disk } in changes {
             let Some(buffer) = self.buffers.iter_mut().find(|b| b.id == id) else {
                 continue;
@@ -555,9 +591,18 @@ impl IdeApp {
             buffer.saved_text = text.clone();
             buffer.editor.update(cx, |state, cx| {
                 let pos = state.cursor_position();
-                state.replace_all(text, window, cx);
+                state.replace_all(text.clone(), window, cx);
                 state.set_cursor_position(pos, window, cx);
             });
+            if buffer.language == Language::Php
+                && let Some(engine) = &php_engine
+            {
+                let diagnostics = engine.did_change(&buffer.path, &text);
+                buffer.synced_text = text;
+                if let Some(php) = &mut self.php {
+                    php.note_change(&buffer.path, diagnostics);
+                }
+            }
             refreshed.push(name);
         }
         if let Some(focus) = focused
@@ -580,6 +625,8 @@ impl IdeApp {
             {
                 if !files.is_empty() {
                     panel.client.messages.push(protocol::Message {
+                        expanded: false,
+                        elapsed: None,
                         stamp: None,
                         agent_name: None,
                         role: Role::Notice,
@@ -593,6 +640,15 @@ impl IdeApp {
     }
 
     fn oc_suggest(&mut self, cx: &mut Context<Self>) {
+        let root = self.root.clone();
+        let index = self.index.clone();
+        let search_source = root
+            .as_ref()
+            .map(|root| context::SearchSource::new(root, self.path_map.as_ref(), index.clone()));
+        let symbol_source = {
+            let source = context::SymbolSource::from_app(self);
+            source.has_clients().then_some(source)
+        };
         let Some(panel) = &mut self.opencode else {
             return;
         };
@@ -601,19 +657,47 @@ impl IdeApp {
         panel.composer.cursor = 0;
         panel.suggestions.clear();
         let text = panel.input.read(cx).value().to_string();
-        if let Some(query) = mention(&text)
-            && let Some(index) = self.index.clone()
-        {
+        if let Some(query) = mention(&text) {
             let query = query.to_owned();
             panel.search = Some(cx.spawn(async move |view, cx| {
                 smol::Timer::after(Duration::from_millis(65)).await;
                 let rows = smol::unblock(move || {
-                    source_index::filter(&index, &query, 10)
-                        .into_iter()
-                        .filter(|m| !sensitive(Path::new(&m.path)))
-                        .take(5)
-                        .map(|m| m.path)
-                        .collect()
+                    let mut rows = Vec::new();
+                    if let Some(index) = index {
+                        rows.extend(
+                            source_index::filter(&index, &query, 10)
+                                .into_iter()
+                                .filter(|m| !sensitive(Path::new(&m.path)))
+                                .take(4)
+                                .map(|m| Suggestion::File(m.path)),
+                        );
+                    }
+                    if !query.trim().is_empty() {
+                        if let Some(symbol_source) = symbol_source {
+                            let root = root.clone().unwrap_or_default();
+                            for symbol in symbol_source.collect_workspace(&query, 3) {
+                                let path = root
+                                    .join(symbol.path.replace('/', std::path::MAIN_SEPARATOR_STR));
+                                rows.push(Suggestion::Symbol {
+                                    path,
+                                    relative: symbol.path,
+                                    line: symbol.line,
+                                    name: symbol.name,
+                                    kind: symbol.kind,
+                                });
+                            }
+                        }
+                        if let Some(search_source) = search_source {
+                            for hit in search_source.search(&query, 3, false) {
+                                rows.push(Suggestion::Retrieval {
+                                    path: hit.path,
+                                    line: hit.line,
+                                    text: hit.text,
+                                });
+                            }
+                        }
+                    }
+                    rows
                 })
                 .await;
                 let _ = view.update(cx, |this, cx| {
@@ -632,7 +716,7 @@ impl IdeApp {
                 .iter()
                 .filter(|name| name.starts_with(cmd))
                 .take(5)
-                .map(|name| format!("/{name}"))
+                .map(|name| Suggestion::Command(format!("/{name}")))
                 .collect();
         }
         cx.notify();
@@ -703,14 +787,135 @@ impl IdeApp {
         cx.notify();
     }
 
-    fn oc_choose(&mut self, item: String, window: &mut Window, cx: &mut Context<Self>) {
+    fn oc_add_attachment(&mut self, label: String, block: Value, cx: &mut Context<Self>) {
         let Some(panel) = &mut self.opencode else {
             return;
         };
-        let command = item.starts_with('/');
+        panel.attachments.retain(|a| a.label != label);
+        panel.attachments.push(Attachment { label, block });
+        cx.notify();
+    }
+
+    fn oc_attach_text(&mut self, label: String, text: String, cx: &mut Context<Self>) {
+        let block = json!({
+            "type": "text",
+            "text": text,
+            "annotations": {"audience": ["assistant"]}
+        });
+        self.oc_add_attachment(label, block, cx);
+    }
+
+    fn oc_attach_symbol(
+        &mut self,
+        path: PathBuf,
+        relative: String,
+        line: u32,
+        name: String,
+        kind: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if sensitive(&path) {
+            self.status = "Этот файл исключён из вложений OpenCode".into();
+            cx.notify();
+            return;
+        }
+        let label = if kind.is_empty() {
+            format!("{name} · {relative}:{line}")
+        } else {
+            format!("{kind} {name} · {relative}:{line}")
+        };
+        self.oc_show(window, cx);
+        cx.spawn(async move |view, cx| {
+            let text = smol::unblock(move || {
+                let source = corvus_core::context::read_text(&path, 512 * 1024).unwrap_or_default();
+                let lines: Vec<&str> = source.lines().collect();
+                if lines.is_empty() {
+                    return format!("{relative}:{line} {name}");
+                }
+                let center = (line.max(1) as usize - 1).min(lines.len() - 1);
+                let start = center.saturating_sub(3);
+                let end = (center + 6).min(lines.len());
+                let mut out = format!("Символ {name} · {relative}:{}-{}\n", start + 1, end);
+                for (offset, source_line) in lines[start..end].iter().enumerate() {
+                    out.push_str(&format!("{}: {}\n", start + offset + 1, source_line));
+                }
+                out
+            })
+            .await;
+            let _ = view.update(cx, |this, cx| {
+                this.oc_attach_text(label, text, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Collect open buffers, LSP symbols and project-search hits and attach
+    /// the budgeted block to the current OpenCode draft as a text attachment.
+    pub(super) fn oc_attach_context(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.root.is_none() {
+            self.status = "Сначала откройте проект".into();
+            cx.notify();
+            return;
+        }
+        let instruction = self
+            .opencode
+            .as_ref()
+            .map(|panel| panel.input.read(cx).value().to_string())
+            .unwrap_or_default();
+        let selection = self
+            .buffers
+            .iter()
+            .find(|buffer| Some(buffer.id) == self.active)
+            .and_then(|buffer| {
+                let state = buffer.editor.read(cx);
+                let range = state.selected_range();
+                (!range.is_empty()).then(|| state.selected_text().to_string())
+            });
+        let request = self.context_request(cx, &instruction, selection.as_deref());
+        let generation = self.project_generation;
+        self.oc_show(window, cx);
+        self.status = "Контекст AI · собираю буферы, символы и поиск…".into();
+        cx.notify();
+        cx.spawn(async move |view, cx| {
+            let rendered = smol::unblock(move || request.render()).await;
+            let _ = view.update(cx, |this, cx| {
+                if this.project_generation != generation {
+                    return;
+                }
+                if rendered.trim().is_empty() {
+                    this.status = "Контекст AI · нет доступных данных".into();
+                    cx.notify();
+                    return;
+                }
+                let chars = rendered.chars().count();
+                let label = format!("Контекст AI · {chars} симв.");
+                let block = json!({
+                    "type": "text",
+                    "text": format!("Контекст проекта ({chars} символов):\n{rendered}"),
+                    "annotations": {"audience": ["assistant"]}
+                });
+                if let Some(panel) = &mut this.opencode {
+                    panel
+                        .attachments
+                        .retain(|old| !old.label.starts_with("Контекст AI"));
+                    panel.attachments.push(Attachment { label, block });
+                }
+                this.status = format!("OpenCode · контекст приложен · {chars} симв.");
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn oc_choose(&mut self, item: Suggestion, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(panel) = &mut self.opencode else {
+            return;
+        };
+        let command = matches!(item, Suggestion::Command(_));
         let text = panel.input.read(cx).value().to_string();
         let value = if command {
-            format!("{item} ")
+            format!("{} ", item.label())
         } else if let Some(at) = text.rfind('@') {
             text[..at].to_string()
         } else {
@@ -723,13 +928,28 @@ impl IdeApp {
         });
         panel.suggestions.clear();
         panel.search = None;
-        if !command && let Some(root) = &self.root {
-            self.oc_attach(
-                Some(root.join(item.replace('/', std::path::MAIN_SEPARATOR_STR))),
-                false,
-                window,
-                cx,
-            );
+        if !command && let Some(root) = self.root.clone() {
+            match item {
+                Suggestion::File(path) => self.oc_attach(
+                    Some(root.join(path.replace('/', std::path::MAIN_SEPARATOR_STR))),
+                    false,
+                    window,
+                    cx,
+                ),
+                Suggestion::Retrieval { path, line, text } => {
+                    let label = format!("{path}:{line}");
+                    let body = format!("Поиск по проекту · {label}\n{text}");
+                    self.oc_attach_text(label, body, cx);
+                }
+                Suggestion::Symbol {
+                    path,
+                    relative,
+                    line,
+                    name,
+                    kind,
+                } => self.oc_attach_symbol(path, relative, line, name, kind, window, cx),
+                Suggestion::Command(_) => {}
+            }
         }
         cx.notify();
     }
@@ -1030,19 +1250,6 @@ impl IdeApp {
                     .on_click(cx.listener(|this, _, window, cx| this.oc_connect(window, cx))),
             )
             .child(
-                Button::new("oc-more")
-                    .ghost()
-                    .small()
-                    .icon(IconName::Ellipsis)
-                    .tooltip("Инструменты чата")
-                    .on_click(cx.listener(|a, _, _, c| {
-                        if let Some(p) = &mut a.opencode {
-                            p.show_tools = !p.show_tools;
-                            c.notify()
-                        }
-                    })),
-            )
-            .child(
                 Button::new("oc-hide")
                     .ghost()
                     .small()
@@ -1071,7 +1278,7 @@ impl IdeApp {
             .overflow_y_scroll()
             .track_scroll(&panel.scroll);
         if client.messages.is_empty() && client.ready() {
-            let intro = "Добавьте выделение через Ctrl+Shift+L или введите @ для поиска файла. Команды доступны через /.";
+            let intro = "Добавьте выделение через Ctrl+Shift+L или введите @ для поиска файла, символа LSP или строки проекта. Команды доступны через /. Кнопка с документом прикладывает собранный контекст AI.";
             history = history.child(
                 v_flex()
                     .py_4()
@@ -1122,6 +1329,9 @@ impl IdeApp {
             }
         }));
         let mut footer = v_flex()
+            .id("oc-message-drop")
+            .drag_over::<ExternalPaths>(|style, _, _, _| style.border_color(rgb(cli::PRIMARY)))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, w, c| this.drop_images(paths, w, c)))
             .flex_shrink_0()
             .border_1()
             .rounded_xl()
@@ -1175,8 +1385,9 @@ impl IdeApp {
             );
         }
         footer = footer.children(self.queue_panel(panel, cx));
-        for (i, name) in panel.suggestions.iter().enumerate() {
-            let item = name.clone();
+        for (i, suggestion) in panel.suggestions.iter().enumerate() {
+            let item = suggestion.clone();
+            let text = suggestion.label();
             footer = footer.child(
                 Button::new(("oc-suggest", i))
                     .ghost()
@@ -1188,8 +1399,9 @@ impl IdeApp {
                         } else {
                             ""
                         },
-                        compact(name, 48)
+                        compact(&text, 54)
                     ))
+                    .tooltip(text)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.oc_choose(item.clone(), window, cx)
                     })),
@@ -1221,32 +1433,36 @@ impl IdeApp {
                     .child(tags),
             );
         }
-        footer = footer.child(
-            div()
-                .px_2()
-                .capture_action(cx.listener(|a, _: &super::MoveDown, _, c| a.oc_cursor(1, c)))
-                .capture_action(cx.listener(|a, _: &super::MoveUp, _, c| a.oc_cursor(-1, c)))
-                .capture_action(cx.listener(|a, _: &super::Escape, _, c| {
-                    if let Some(p) = &mut a.opencode
-                        && !p.suggestions.is_empty()
-                    {
-                        p.suggestions.clear();
-                        c.stop_propagation();
-                        c.notify()
-                    } else {
-                        c.propagate()
-                    }
-                }))
-                .capture_action(cx.listener(|this, e: &Enter, window, cx| {
-                    if !e.shift {
-                        cx.stop_propagation();
-                        this.submit(window, cx);
-                    } else {
-                        cx.propagate();
-                    }
-                }))
-                .child(Textarea::new(&panel.input).appearance(false)),
-        );
+        footer =
+            footer.child(
+                div()
+                    .px_2()
+                    .capture_action(cx.listener(
+                        |a, _: &gpui_kit::component::input::Paste, w, c| a.paste_image(w, c),
+                    ))
+                    .capture_action(cx.listener(|a, _: &super::MoveDown, _, c| a.oc_cursor(1, c)))
+                    .capture_action(cx.listener(|a, _: &super::MoveUp, _, c| a.oc_cursor(-1, c)))
+                    .capture_action(cx.listener(|a, _: &super::Escape, _, c| {
+                        if let Some(p) = &mut a.opencode
+                            && !p.suggestions.is_empty()
+                        {
+                            p.suggestions.clear();
+                            c.stop_propagation();
+                            c.notify()
+                        } else {
+                            c.propagate()
+                        }
+                    }))
+                    .capture_action(cx.listener(|this, e: &Enter, window, cx| {
+                        if !e.shift {
+                            cx.stop_propagation();
+                            this.submit(window, cx);
+                        } else {
+                            cx.propagate();
+                        }
+                    }))
+                    .child(Textarea::new(&panel.input).appearance(false)),
+            );
         let mut actions = h_flex()
             .flex_wrap()
             .px_2()
@@ -1257,9 +1473,27 @@ impl IdeApp {
                     .small()
                     .ghost()
                     .icon(IconName::Paperclip)
+                    .tooltip("Прикрепить изображение · Ctrl+V или перетащите файл сюда")
+                    .on_click(cx.listener(|this, _, w, c| this.pick_image(w, c))),
+            )
+            .child(
+                Button::new("oc-attach-code")
+                    .small()
+                    .ghost()
+                    .icon(IconName::FileCode)
                     .tooltip("Добавить выделение или активный файл")
                     .on_click(
                         cx.listener(|this, _, window, cx| this.oc_attach(None, false, window, cx)),
+                    ),
+            )
+            .child(
+                Button::new("oc-attach-context")
+                    .small()
+                    .ghost()
+                    .icon(IconName::FileText)
+                    .tooltip("Приложить контекст AI: открытые буферы, символы LSP и поиск")
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.oc_attach_context(window, cx)),
                     ),
             )
             .child(self.oc_options(panel, cx));
@@ -1291,7 +1525,7 @@ impl IdeApp {
                     })),
             );
         }
-        if busy && !panel.input.read(cx).value().trim().is_empty() {
+        if busy && panel.has_prompt(cx) {
             actions = actions.child(
                 Button::new("oc-queue")
                     .small()
@@ -1322,7 +1556,7 @@ impl IdeApp {
                     .custom(primary)
                     .icon(IconName::Send)
                     .tooltip("Отправить · Enter")
-                    .disabled(!client.ready() || panel.input.read(cx).value().trim().is_empty())
+                    .disabled(!client.ready() || !panel.has_prompt(cx))
                     .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
             )
         };
@@ -1345,13 +1579,19 @@ impl IdeApp {
                         .child(self.session_tabs(panel, cx))
                         .child(self.mode_select(panel, cx)),
                 )
-                .children(panel.show_tools.then(|| {
+                .child(
                     h_flex()
+                        .flex_shrink_0()
+                        .border_b_1()
+                        .border_color(border)
+                        .gap_1()
                         .px_2()
                         .py_1()
                         .flex_wrap()
                         .child(self.chat_toolbar(panel, cx))
+                        .child(div().w(px(1.)).h(px(16.)).bg(border))
                         .child(self.oc_tools(cx))
+                        .child(div().flex_1())
                         .child(
                             Button::new("oc-size")
                                 .ghost()
@@ -1361,13 +1601,18 @@ impl IdeApp {
                                 } else {
                                     IconName::ChevronsLeft
                                 })
-                                .tooltip("Изменить ширину")
+                                .tooltip(if wide {
+                                    "Сузить панель"
+                                } else {
+                                    "Расширить панель"
+                                })
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     let size = if wide { 412. } else { 600. };
                                     this.set_panel_size(super::panels::Panel::Chat, size, cx);
                                 })),
-                        )
-                }))
+                        ),
+                )
+                .children(self.find_panel(panel, cx))
                 .child(self.chat_viewport(history, &panel.scroll, cx))
                 .children(self.activity_panel(panel, cx))
                 .children(self.agents_panel(panel, cx))
@@ -1380,12 +1625,7 @@ impl IdeApp {
                         .max_h(relative(0.75))
                         .flex_shrink_0()
                         .overflow_y_scroll()
-                        .child(
-                            footer
-                                .children(self.find_panel(panel, cx))
-                                .child(self.context_panel(panel, cx))
-                                .child(actions),
-                        ),
+                        .child(footer.child(self.context_panel(panel, cx)).child(actions)),
                 )
                 .into_any_element(),
         )
@@ -1438,6 +1678,8 @@ assert session_usage(db, "a") == (168, 8000)
         use super::{ChatMode, HistoryRows, Role, protocol::Message};
         let message = |role| Message {
             role,
+            expanded: false,
+            elapsed: None,
             stamp: None,
             agent_name: None,
             text: String::new(),
@@ -1460,9 +1702,8 @@ assert session_usage(db, "a") == (168, 8000)
         assert_eq!(page.row(101), 1);
         assert_eq!(page.message(page.row(102)), 102);
         let full = HistoryRows::new(&messages, ChatMode::Full, 80);
-        assert_eq!(full.indices.len(), 80);
-        assert_eq!(full.message(1), 23);
-        assert_eq!(full.row(101), 79);
+        assert_eq!(full.indices, [0, 1, 101, 102]);
+        assert_eq!(full.row(101), 2);
         let hidden = HistoryRows::new(&messages[1..101], ChatMode::Compact, 80);
         assert!(hidden.indices.is_empty() && !hidden.older);
     }

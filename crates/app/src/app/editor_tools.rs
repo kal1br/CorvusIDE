@@ -199,7 +199,15 @@ impl IdeApp {
         }))
     }
     pub(super) fn workspace_symbols(&mut self, w: &mut Window, c: &mut Context<Self>) {
-        if self.clients.is_empty() {
+        if self.php.is_none()
+            && self
+                .buffers
+                .iter()
+                .any(|buffer| buffer.language == Language::Php)
+        {
+            let _ = self.ensure_php_backend(c);
+        }
+        if self.clients.is_empty() && self.php.is_none() {
             self.status = "Откройте Go или PHP файл".into();
             c.notify();
             return;
@@ -218,6 +226,7 @@ impl IdeApp {
                 }
             })
             .collect::<Vec<_>>();
+        let php_engine = self.php.as_ref().map(|php| php.engine.clone());
         let generation = self.project_generation;
         let view = c.weak_entity();
         let map = self.path_map.clone();
@@ -243,6 +252,21 @@ impl IdeApp {
                                     location.range.start.line + 1
                                 ),
                                 Choice::Location(path, location.range.start),
+                            ));
+                        }
+                    }
+                }
+                if let Some(engine) = php_engine {
+                    for item in engine.workspace_symbols(&query).into_iter().take(500) {
+                        if let Some(path) = target_path(&map, &item.location.uri) {
+                            rows.push((
+                                format!(
+                                    "{}  ·  {}:{}",
+                                    item.name,
+                                    path.display(),
+                                    item.location.range.start.line + 1
+                                ),
+                                Choice::Location(path, item.location.range.start),
                             ));
                         }
                     }
@@ -307,9 +331,13 @@ impl IdeApp {
         ];
         self.status = "AI · Готовлю предложение…".into();
         c.notify();
+        let started = std::time::Instant::now();
         c.spawn(async move |v, c| {
             let answer = smol::unblock(move || model.chat(&messages)).await;
+            let elapsed = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
             let _ = v.update(c, |a, c| {
+                let result = answer.as_ref().map(|_| ()).map_err(|err| err.to_string());
+                a.record_ai_response(elapsed, result);
                 if !a
                     .buffers
                     .iter()
@@ -326,12 +354,14 @@ impl IdeApp {
                             reply
                         };
                         after.replace_range(range, &result);
-                        a.offer(path, before, after, c)
+                        a.offer(path, before, after, c);
+                        a.refresh_status()
                     }
-                    _ => {
-                        a.status = "AI · Не удалось получить правку".into();
+                    Ok(_) => {
+                        a.status = "AI · Пустой ответ модели".into();
                         c.notify()
                     }
+                    Err(_) => a.refresh_status(),
                 }
             });
         })

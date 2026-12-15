@@ -1,5 +1,6 @@
-//! Phpactor may not advertise formatting. Run a global formatter on a
-//! private copy, so neither the original file nor unsaved edits are at risk.
+//! The embedded PHP engine does not format. Run `php-cs-fixer` as a fallback
+//! on a private copy, so neither the original file nor unsaved edits are at
+//! risk.
 use super::workspace::{self, WslPathMap};
 use corvus_core::project;
 use std::{
@@ -56,7 +57,7 @@ pub(super) fn format(map: &Option<WslPathMap>, root: &Path, text: &str) -> Resul
     } else {
         let tool = project::find_tool("php-cs-fixer")
             .or_else(|| project::find_tool("php-cs-fixer.exe"))
-            .ok_or("Сервер не поддерживает форматирование PHP. Установите php-cs-fixer в PATH")?;
+            .ok_or("Встроенный PHP-движок не форматирует. Установите php-cs-fixer в PATH")?;
         let mut command = Command::new(tool);
         command.current_dir(dir.path());
         command
